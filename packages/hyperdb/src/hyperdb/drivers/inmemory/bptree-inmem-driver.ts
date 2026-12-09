@@ -914,6 +914,11 @@ export class BptreeInmemDriver implements DBDriver {
     return tableData.idIndex.values();
   }
 
+  *scanIds(tableName: string): Generator<DBCmd, string[]> {
+    const rows = yield* this.scanAll(tableName);
+    return rows.map((row) => row.id);
+  }
+
   *upsert(tableName: string, values: Row[]): Generator<DBCmd, void> {
     if (this.isInTransaction) {
       throw new Error("can't run while transaction is in progress");

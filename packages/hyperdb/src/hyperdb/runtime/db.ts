@@ -265,6 +265,22 @@ export class DB implements HyperDB {
     return validateRecordsFromDriver(table, records, this.options);
   }
 
+  /** @internal Every stored ID of the table, for runtimes that track them. */
+  *scanIds(table: TableDefinition): Generator<DBCmd, string[]> {
+    this.throwIfClosed();
+    const options = { traceContext: getDriverTraceContextForDB(this) };
+    if (this.driver.scanIds) {
+      return yield* this.driver.scanIds(table.tableName, options);
+    }
+    if (this.driver.scanAll) {
+      const records = yield* this.driver.scanAll(table.tableName, options);
+      return (records as Row[]).map((row) => row.id);
+    }
+    throw new Error(
+      `Driver does not support ID scans for table: ${table.tableName}`,
+    );
+  }
+
   *beginTx(mode: DBTransactionMode = "readwrite"): Generator<DBCmd, DBTx> {
     this.throwIfClosed();
     const tx = yield* this.driver.beginTx(mode, {

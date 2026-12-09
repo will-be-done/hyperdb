@@ -52,6 +52,11 @@ export interface DBDriver extends BaseDBDriverOperations {
     tableName: string,
     options?: DBDriverOperationOptions,
   ): Generator<DBCmd, unknown[]>;
+  /** Internal bulk read of every stored ID, without decoding rows. */
+  scanIds?(
+    tableName: string,
+    options?: DBDriverOperationOptions,
+  ): Generator<DBCmd, string[]>;
   beginTx(
     mode?: DBTransactionMode,
     options?: DBDriverOperationOptions,

@@ -38,6 +38,9 @@ describe("IdbDriver scanAll", () => {
       await execAsync(db.insert(bulkRowsTable, rows));
 
       await expect(execAsync(db.scanAll(bulkRowsTable))).resolves.toEqual(rows);
+      await expect(execAsync(db.scanIds(bulkRowsTable))).resolves.toEqual(
+        rows.map((row) => row.id),
+      );
     } finally {
       driver.close();
       await deleteDatabase(databaseName);

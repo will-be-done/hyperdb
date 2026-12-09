@@ -4,6 +4,7 @@ import type {
   HyperDB,
   HyperDBTx,
   HybridPreloadTableSpecInput,
+  HybridRefreshRead,
   ValidateHybridPreloadTableSpecs,
 } from "../core/contracts";
 import type {
@@ -731,6 +732,30 @@ export class SubscribableDB implements HyperDB {
     specs: TSpecs & ValidateHybridPreloadTableSpecs<TSpecs>,
   ): Generator<DBCmd, void> {
     yield* this.delegateDB().preloadTables(specs);
+  }
+
+  *preloadIds(tables: readonly TableDefinition[]): Generator<DBCmd, void> {
+    const db = this.delegateDB();
+    if (!db.preloadIds) throw new Error("The wrapped DB cannot preload IDs");
+    yield* db.preloadIds(tables);
+  }
+
+  /**
+   * Replaces cached rows with their stored values and notifies subscribers of
+   * what changed. Hooks do not run: whoever wrote the stored rows ran them.
+   */
+  *refresh(reads: readonly HybridRefreshRead[]): Generator<DBCmd, Op[]> {
+    const db = this.delegateDB();
+    if (!db.refresh) return [];
+    const ops = yield* db.refresh(reads);
+    if (ops.length === 0) return ops;
+    notifySubscribers(
+      this.subscribers,
+      Object.freeze(ops.map((op) => Object.freeze(op))),
+      withoutInternalTraits(this.getTraits()),
+      this.incrementRevision(),
+    );
+    return ops;
   }
 
   *beginTx(mode: DBTransactionMode = "readwrite"): Generator<DBCmd, HyperDBTx> {

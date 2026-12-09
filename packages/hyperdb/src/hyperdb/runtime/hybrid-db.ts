@@ -4,8 +4,10 @@ import type {
   HyperDB,
   HyperDBTx,
   HybridPreloadTableSpecInput,
+  HybridRefreshRead,
   ValidateHybridPreloadTableSpecs,
 } from "../core/contracts";
+import type { Op } from "./ops";
 import {
   type Row,
   type SelectOptions,
@@ -29,11 +31,14 @@ import type {
 } from "../schema/table";
 import AwaitLock from "../utils/await-lock";
 import { refVar, type RefVar } from "../utils";
-import { cloneDeep } from "../utils/toolkit";
+import { cloneDeep, isDeepEqual } from "../utils/toolkit";
 import { deepFreeze } from "../deep-freeze";
 import {
   createHybridIntervalCache,
+  forgetExactUniqhashCoverageForRows,
   hybridIntervalScan,
+  markIdsCached,
+  setKnownIds,
   intervalFromClauses,
   mergeCoverage,
   mergeExactUniqhashCoverage,
@@ -336,6 +341,28 @@ function clauseAfterKey(cols: string[], row: Row, depth: number): WhereClause {
   };
 }
 
+const refreshBatchSize = 500;
+
+function* readRowsById(
+  db: HyperDB | HyperDBTx,
+  table: TableDefinition,
+  ids: readonly string[],
+): Generator<DBCmd, Row[]> {
+  const rows: Row[] = [];
+  for (let i = 0; i < ids.length; i += refreshBatchSize) {
+    rows.push(
+      ...((yield* db.intervalScan(
+        table,
+        table.idIndexName,
+        ids
+          .slice(i, i + refreshBatchSize)
+          .map((id) => ({ eq: [{ col: "id", val: id }] })),
+      )) as Row[]),
+    );
+  }
+  return rows;
+}
+
 function pendingRowIds(
   persistence: HybridPersistenceQueue,
   table: TableDefinition,
@@ -534,6 +561,117 @@ export class HybridDB implements HyperDB {
       // Let reads, writes and the UI that queued behind this page run.
       yield* unwrap(new Promise<void>((resolve) => setTimeout(resolve, 0)));
     }
+  }
+
+  *preloadIds(tables: readonly TableDefinition[]): Generator<DBCmd, void> {
+    this.throwIfCrashed();
+    const { primary, state } = this;
+    const traceContext = getDriverTraceContextForDB(this);
+    for (const table of tables) {
+      if (this.isUncached(table)) {
+        throw new Error(
+          `HybridDB cannot preload IDs of uncached table: ${table.tableName}`,
+        );
+      }
+    }
+    const reader = withDriverTraceContextTrait(primary, traceContext);
+    if (!reader.scanIds) {
+      throw new Error("HybridDB primary does not support ID scans");
+    }
+    // This runtime's own writes cover their IDs on commit, so a write
+    // still persisting while the IDs are read is answered from the cache.
+    yield* withHybridLock(state, function* () {
+      for (const table of tables) {
+        setKnownIds(
+          state.cachedIntervals,
+          table,
+          yield* reader.scanIds!(table),
+        );
+      }
+    });
+  }
+
+  *refresh(reads: readonly HybridRefreshRead[]): Generator<DBCmd, Op[]> {
+    this.throwIfCrashed();
+    const { cache, primary, state } = this;
+    const traceContext = getDriverTraceContextForDB(this);
+    const isUncached = this.isUncached.bind(this);
+    return yield* withHybridLock(state, function* () {
+      // The cache holds the newest value of a row whose write has not reached
+      // the primary yet.
+      const plans = reads.flatMap(({ table, ids }) => {
+        if (isUncached(table)) return [];
+        const pending = pendingRowIds(state.persistence, table);
+        const refreshed = [...new Set(ids)].filter((id) => !pending.has(id));
+        return refreshed.length === 0 ? [] : [{ table, ids: refreshed }];
+      });
+      if (plans.length === 0) return [];
+
+      const reader = withDriverTraceContextTrait(primary, traceContext);
+      const tx = reader.canUseReadonlyTransactionsForSelectors()
+        ? yield* reader.beginTx("readonly")
+        : undefined;
+      const storedByPlan: Row[][] = [];
+      try {
+        for (const { table, ids } of plans) {
+          storedByPlan.push(yield* readRowsById(tx ?? reader, table, ids));
+        }
+      } finally {
+        if (tx) yield* tx.rollback();
+      }
+
+      const cacheDB = withDriverTraceContextTrait(cache, traceContext);
+      const ops: Op[] = [];
+      for (const [i, { table, ids }] of plans.entries()) {
+        const stored = new Map(storedByPlan[i]!.map((row) => [row.id, row]));
+        const cached = new Map(
+          (yield* readRowsById(cacheDB, table, ids)).map((row) => [
+            row.id,
+            row,
+          ]),
+        );
+        const upserts: Row[] = [];
+        const deletes: string[] = [];
+        const replaced: Row[] = [];
+        for (const id of ids) {
+          const storedRow = stored.get(id);
+          const cachedRow = cached.get(id);
+          if (storedRow && !cachedRow) {
+            upserts.push(storedRow);
+            ops.push({ type: "insert", table, newValue: storedRow });
+          } else if (storedRow && cachedRow) {
+            if (isDeepEqual(storedRow, cachedRow)) continue;
+            upserts.push(storedRow);
+            replaced.push(cachedRow);
+            ops.push({
+              type: "upsert",
+              table,
+              oldValue: cachedRow,
+              newValue: storedRow,
+            });
+          } else if (cachedRow) {
+            deletes.push(id);
+            replaced.push(cachedRow);
+            ops.push({ type: "delete", table, oldValue: cachedRow });
+          }
+        }
+        forgetExactUniqhashCoverageForRows(
+          state.cachedIntervals,
+          table,
+          replaced,
+        );
+        if (upserts.length > 0) {
+          // Stored rows are valid write input.
+          yield* cacheDB.upsert(table, upserts as never[]);
+        }
+        if (deletes.length > 0) yield* cacheDB.delete(table, deletes);
+        mergeExactUniqhashCoverageForRows(state.cachedIntervals, table, [
+          ...stored.values(),
+        ]);
+        markIdsCached(state.cachedIntervals, table, ids);
+      }
+      return ops;
+    });
   }
 
   *beginTx(mode: DBTransactionMode = "readwrite"): Generator<DBCmd, HyperDBTx> {

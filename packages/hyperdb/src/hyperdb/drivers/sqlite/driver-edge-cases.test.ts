@@ -283,6 +283,9 @@ describe("SQLite driver edge case regressions", () => {
     expect(execSync(driver.scanAll(noSideTablesTable.tableName))).toEqual([
       { id: "b" },
     ]);
+    expect(execSync(driver.scanIds(noSideTablesTable.tableName))).toEqual([
+      "b",
+    ]);
   });
 
   it("refuses the connection after a transaction rollback fails", async () => {
