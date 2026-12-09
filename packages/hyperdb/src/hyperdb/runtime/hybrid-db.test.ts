@@ -21,7 +21,7 @@ import {
 } from "../commands/selector/selector";
 import { selectFrom } from "../commands/selector/builder";
 import { unwrap } from "../commands/async";
-import { execAsync } from "../core/executor";
+import { execAsync, execSync } from "../core/executor";
 import { HybridPersistenceQueue } from "./hybrid-persistence";
 import { asyncDispatch, upsert } from "../commands/action/builders";
 import {
@@ -1509,6 +1509,118 @@ describe("HybridDB", () => {
     const tx = await txPromise;
     expect(txResolved).toBe(true);
     await tx.rollback();
+  });
+
+  it("serves cached scans without waiting for a held lock", async () => {
+    const { db, hybrid } = await createDBs();
+    const range = [
+      { gte: [{ col: "value", val: 1 }], lte: [{ col: "value", val: 9 }] },
+    ];
+    await db.insert(tasksTable, [createTask(1)]);
+    await db.intervalScan(tasksTable, "byValue", range);
+
+    const writer = await db.beginTx();
+    await writer.insert(tasksTable, [createTask(2)]);
+
+    // execSync throws if the scan awaits anything, such as the lock.
+    expect(execSync(hybrid.intervalScan(tasksTable, "byValue", range))).toEqual(
+      [createTask(1)],
+    );
+    const reader = execSync(hybrid.beginTx("readonly"));
+    expect(execSync(reader.intervalScan(tasksTable, "byValue", range))).toEqual(
+      [createTask(1)],
+    );
+    execSync(reader.rollback());
+
+    await writer.commit();
+    expect(execSync(hybrid.intervalScan(tasksTable, "byValue", range))).toEqual(
+      [createTask(1), createTask(2)],
+    );
+  });
+
+  it("serves cached scans while another scan reads the primary", async () => {
+    const { db, hybrid, primary } = await createDBs();
+    const cachedRange = [{ eq: [{ col: "value", val: 1 }] }];
+    await db.insert(tasksTable, [createTask(1)]);
+    await new AsyncDB(primary).insert(tasksTable, [createTask(5)]);
+    await db.intervalScan(tasksTable, "byValue", cachedRange);
+
+    const resumeScan = deferred();
+    const originalPrimaryScan = DB.prototype.intervalScan.bind(primary);
+    vi.spyOn(primary, "intervalScan").mockImplementation(
+      function* (table, indexName, clauses, selectOptions) {
+        yield* unwrap(resumeScan.promise);
+        return yield* originalPrimaryScan(
+          table,
+          indexName,
+          clauses,
+          selectOptions,
+        );
+      },
+    );
+    const slowRead = db.intervalScan(tasksTable, "byValue", [
+      { eq: [{ col: "value", val: 5 }] },
+    ]);
+    await waitOneTurn();
+
+    expect(
+      execSync(hybrid.intervalScan(tasksTable, "byValue", cachedRange)),
+    ).toEqual([createTask(1)]);
+
+    resumeScan.resolve();
+    await expect(slowRead).resolves.toEqual([createTask(5)]);
+  });
+
+  it("makes scans that need the primary wait for a held lock", async () => {
+    const { db } = await createDBs();
+    const writer = await db.beginTx();
+
+    let read = false;
+    const readPromise = db
+      .intervalScan(tasksTable, "byValue", [{ eq: [{ col: "value", val: 1 }] }])
+      .then((rows) => {
+        read = true;
+        return rows;
+      });
+    await waitOneTurn();
+    expect(read).toBe(false);
+
+    await writer.insert(tasksTable, [createTask(1)]);
+    await writer.commit();
+    await expect(readPromise).resolves.toEqual([createTask(1)]);
+  });
+
+  it("makes cached scans wait while tables load", async () => {
+    const { db, primary } = await createDBs();
+    const range = [{ eq: [{ col: "value", val: 1 }] }];
+    await db.insert(tasksTable, [createTask(1)]);
+    await db.intervalScan(tasksTable, "byValue", range);
+
+    const resumeLoad = deferred();
+    const originalLoad = DB.prototype.loadTables.bind(primary);
+    vi.spyOn(primary, "loadTables").mockImplementation(function* (tables) {
+      yield* unwrap(resumeLoad.promise);
+      return yield* originalLoad(tables);
+    });
+    const loading = db.loadTables([tasksTable]);
+    await waitOneTurn();
+
+    let read = false;
+    const readPromise = db
+      .intervalScan(tasksTable, "byValue", range)
+      .then((rows) => {
+        read = true;
+        return rows;
+      });
+    await waitOneTurn();
+    expect(read).toBe(false);
+
+    resumeLoad.resolve();
+    await loading;
+    // The read ran after the reload, so it saw what the primary holds then.
+    await expect(readPromise).resolves.toEqual(
+      await new AsyncDB(primary).intervalScan(tasksTable, "byValue", range),
+    );
   });
 
   it("shares the concurrency lock across withTraits wrappers", async () => {
