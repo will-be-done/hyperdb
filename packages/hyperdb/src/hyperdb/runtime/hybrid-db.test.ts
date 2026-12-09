@@ -511,6 +511,51 @@ describe("HybridDB", () => {
     expect(primaryScanSpy).not.toHaveBeenCalled();
   });
 
+  it("refreshes a unique value that moved to another row", async () => {
+    const { db, hybrid, primary } = await createDBs();
+    const [first, second] = [createTask(1), createTask(2)];
+    await new AsyncDB(primary).insert(tasksTable, [first, second]);
+    await execAsync(
+      hybrid.preloadTables([{ table: tasksTable, scanIndex: "byIds" }]),
+    );
+
+    const otherWriter = new AsyncDB(primary);
+    await otherWriter.delete(tasksTable, [second.id]);
+    const firstStored = { ...first, slug: second.slug };
+    await otherWriter.upsert(tasksTable, [firstStored]);
+
+    await execAsync(
+      hybrid.refresh([{ table: tasksTable, ids: [first.id, second.id] }]),
+    );
+
+    await expect(db.intervalScan(tasksTable, "byIds", [{}])).resolves.toEqual([
+      firstStored,
+    ]);
+  });
+
+  it("finds the new owner of a unique value a refreshed row gave up", async () => {
+    const { db, hybrid, primary, primaryScanSpy } = await createDBs();
+    const task = createTask(1);
+    await new AsyncDB(primary).insert(tasksTable, [task]);
+    const bySlug = (slug: string) =>
+      db.intervalScan(tasksTable, "bySlug", [
+        { eq: [{ col: "slug", val: slug }] },
+      ]);
+    await expect(bySlug(task.slug)).resolves.toEqual([task]);
+
+    const otherWriter = new AsyncDB(primary);
+    const moved = { ...task, slug: "moved" };
+    const owner = { ...createTask(2), slug: task.slug };
+    await otherWriter.upsert(tasksTable, [moved]);
+    await otherWriter.insert(tasksTable, [owner]);
+
+    await execAsync(hybrid.refresh([{ table: tasksTable, ids: [task.id] }]));
+
+    primaryScanSpy.mockClear();
+    await expect(bySlug(task.slug)).resolves.toEqual([owner]);
+    expect(primaryScanSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps a write still persisting when its row is refreshed", async () => {
     const { db, hybrid, primary } = await createDBs();
     const subscribable = new SubscribableDB(hybrid);

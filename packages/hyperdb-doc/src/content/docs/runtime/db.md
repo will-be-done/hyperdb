@@ -325,8 +325,9 @@ later are not in it until something loads them.
 When another writer sharing the primary store, such as another browser tab,
 changes rows this runtime has cached, `refresh` rereads them by ID and replaces
 the cached copies. It reads every listed table in one readonly transaction
-where the driver supports one, so rows of different tables come from the same
-snapshot. Rows whose own writes are still persisting keep their cached value.
+where the driver supports one (IndexedDB does, SQLite does not), so rows of
+different tables come from the same snapshot. Without one, a write between
+the reads can return rows from different states. Rows whose own writes are still persisting keep their cached value.
 On a `SubscribableDB` it notifies subscribers of what changed and returns the
 operations; hooks do not run, because the writer of the stored rows ran them:
 

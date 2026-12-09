@@ -227,6 +227,12 @@ export function isDeepEqual(a: unknown, b: unknown): boolean {
   const bBinary = b instanceof ArrayBuffer || ArrayBuffer.isView(b);
   if (aBinary || bBinary) {
     if (!aBinary || !bBinary) return false;
+    // The codec stores an ArrayBuffer and each view type as distinct values.
+    if (
+      Object.prototype.toString.call(a) !== Object.prototype.toString.call(b)
+    ) {
+      return false;
+    }
     const aBytes = bytesOf(a);
     const bBytes = bytesOf(b);
     return (

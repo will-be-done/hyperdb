@@ -505,23 +505,43 @@ export const markIdsCached = (
   }
 };
 
-/** Drops exact coverage of the rows' unique values, which may now belong to
- * rows not in the cache. */
+/** Drops coverage of the rows' unique values, which may now belong to rows
+ * not in the cache. Their IDs stay covered: an ID never moves to another row. */
 export const forgetExactUniqhashCoverageForRows = (
   cachedIntervals: HybridIntervalCache,
   table: TableDefinition,
   rows: Row[],
 ) => {
+  if (rows.length === 0) return;
   for (const [indexName, indexConfig] of Object.entries(table.indexes)) {
-    if (indexConfig.type !== "uniqhash" || indexConfig.cols.length !== 1) {
+    if (
+      indexName === table.idIndexName ||
+      indexConfig.type !== "uniqhash" ||
+      indexConfig.cols.length !== 1
+    ) {
       continue;
     }
-    const exactKeys = cachedIntervals.exactKeys.get(cacheKey(table, indexName));
-    if (!exactKeys) continue;
+    const key = cacheKey(table, indexName);
+    const exactKeys = cachedIntervals.exactKeys.get(key);
     const col = String(indexConfig.cols[0]);
+    const points: NormalizedInterval[] = [];
     for (const row of rows) {
       const value = rowToIndexValue(row, col);
-      if (value !== undefined) exactKeys.delete(exactValueKey(value));
+      if (value === undefined) continue;
+      exactKeys?.delete(exactValueKey(value));
+      points.push({
+        lower: [value],
+        lowerInclusive: true,
+        upper: [value],
+        upperInclusive: true,
+      });
+    }
+    const covered = cachedIntervals.get(key);
+    if (covered && points.length > 0) {
+      cachedIntervals.set(
+        key,
+        subtractIntervals(covered, mergeIntervals(points)),
+      );
     }
   }
 };

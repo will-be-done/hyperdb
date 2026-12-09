@@ -622,6 +622,7 @@ export class HybridDB implements HyperDB {
 
       const cacheDB = withDriverTraceContextTrait(cache, traceContext);
       const ops: Op[] = [];
+      const changes = [];
       for (const [i, { table, ids }] of plans.entries()) {
         const stored = new Map(storedByPlan[i]!.map((row) => [row.id, row]));
         const cached = new Map(
@@ -655,16 +656,36 @@ export class HybridDB implements HyperDB {
             ops.push({ type: "delete", table, oldValue: cachedRow });
           }
         }
+        changes.push({ table, ids, stored, upserts, deletes, replaced });
+      }
+
+      // One cache transaction, so a failed write leaves the cache as it was.
+      // Deletes and replaced rows go first: a stored row can take a unique
+      // value that a cached row still holds.
+      if (changes.some((c) => c.upserts.length + c.deletes.length > 0)) {
+        const cacheTx = yield* cacheDB.beginTx("readwrite");
+        try {
+          for (const { table, upserts, deletes, replaced } of changes) {
+            const removed = [...deletes, ...replaced.map((row) => row.id)];
+            if (removed.length > 0) yield* cacheTx.delete(table, removed);
+            if (upserts.length > 0) {
+              // Stored rows are valid write input.
+              yield* cacheTx.upsert(table, upserts as never[]);
+            }
+          }
+          yield* cacheTx.commit();
+        } catch (error) {
+          yield* cacheTx.rollback();
+          throw error;
+        }
+      }
+
+      for (const { table, ids, stored, replaced } of changes) {
         forgetExactUniqhashCoverageForRows(
           state.cachedIntervals,
           table,
           replaced,
         );
-        if (upserts.length > 0) {
-          // Stored rows are valid write input.
-          yield* cacheDB.upsert(table, upserts as never[]);
-        }
-        if (deletes.length > 0) yield* cacheDB.delete(table, deletes);
         mergeExactUniqhashCoverageForRows(state.cachedIntervals, table, [
           ...stored.values(),
         ]);
