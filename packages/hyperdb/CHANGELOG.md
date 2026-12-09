@@ -1,5 +1,11 @@
 # @will-be-done/hyperdb
 
+## 0.14.0
+
+### Minor Changes
+
+- 4be3413: HybridDB can preload only a table's stored IDs (`preloadIds`), so lookups of unknown IDs skip the primary store, and can reread rows another writer changed (`refresh`), in one readonly transaction where the driver supports one, replacing their cached copies and notifying subscribers.
+
 ## 0.13.0
 
 ### Minor Changes
