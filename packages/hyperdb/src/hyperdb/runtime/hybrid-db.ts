@@ -30,12 +30,14 @@ import type {
   TableDefinition,
 } from "../schema/table";
 import AwaitLock from "../utils/await-lock";
+import type { SelectCommandEvent } from "../core/tracer";
 import { refVar, type RefVar } from "../utils";
 import { cloneDeep, isDeepEqual } from "../utils/toolkit";
 import { deepFreeze } from "../deep-freeze";
 import {
   createHybridIntervalCache,
   forgetExactUniqhashCoverageForRows,
+  cachedIntervalScan,
   hybridIntervalScan,
   markIdsCached,
   setKnownIds,
@@ -61,6 +63,9 @@ export { HybridDBCrashedError } from "./hybrid-persistence";
 
 type HybridDBState = {
   cachedIntervals: HybridIntervalCache;
+  // loadTables resets the cache and its coverage in separate steps; reads in
+  // between must not trust either.
+  loadingTables: number;
   lock: AwaitLock;
   persistence: HybridPersistenceQueue;
   uncachedTableNames: ReadonlySet<string>;
@@ -137,6 +142,7 @@ const createHybridDBState = (
   uncachedTables: readonly TableDefinition[] = [],
 ): HybridDBState => ({
   cachedIntervals: createHybridIntervalCache(),
+  loadingTables: 0,
   lock: new AwaitLock(),
   persistence: new HybridPersistenceQueue(),
   uncachedTableNames: new Set(uncachedTables.map((table) => table.tableName)),
@@ -182,6 +188,35 @@ function* acquireHybridLock(
     released = true;
     state.lock.release();
   };
+}
+
+// Writes publish to the cache atomically on commit and widen coverage only
+// after their rows are in it, so a scan the cache covers reads committed state
+// without the lock. Only scans that read the primary take it.
+function* scanCachedWithoutLock<TTable extends TableDefinition>(
+  state: HybridDBState,
+  cache: HyperDB,
+  selectEvent: SelectCommandEvent | undefined,
+  table: TTable,
+  indexName: keyof ExtractIndexes<TTable>,
+  clauses: WhereClause[],
+  selectOptions: SelectOptions | undefined,
+): Generator<DBCmd, ExtractSchema<TTable>[] | undefined> {
+  if (
+    state.loadingTables > 0 ||
+    state.uncachedTableNames.has(table.tableName)
+  ) {
+    return undefined;
+  }
+  return yield* cachedIntervalScan(
+    cache,
+    state.cachedIntervals,
+    selectEvent,
+    table,
+    indexName,
+    clauses,
+    selectOptions,
+  );
 }
 
 function* withHybridLock<T>(
@@ -433,9 +468,14 @@ export class HybridDB implements HyperDB {
     const { cache, primary, state } = this;
     yield* this.waitForPendingPersistence();
     yield* withHybridLock(this.state, function* () {
-      yield* primary.loadTables(tables);
-      yield* cache.loadTables(tables);
-      state.cachedIntervals.clear();
+      state.loadingTables++;
+      try {
+        yield* primary.loadTables(tables);
+        yield* cache.loadTables(tables);
+        state.cachedIntervals.clear();
+      } finally {
+        state.loadingTables--;
+      }
     });
   }
 
@@ -741,6 +781,16 @@ export class HybridDB implements HyperDB {
     const waitForPendingPersistenceForScan =
       this.waitForPendingPersistenceForScan.bind(this);
     const uncached = this.isUncached(table);
+    const cachedRows = yield* scanCachedWithoutLock(
+      state,
+      withDriverTraceContextTrait(cache, traceContext),
+      selectEvent,
+      table,
+      indexName,
+      clauses,
+      selectOptions,
+    );
+    if (cachedRows) return cachedRows;
     return yield* withHybridLock(this.state, function* () {
       return yield* hybridIntervalScan(
         withDriverTraceContextTrait(primary, traceContext),
@@ -1118,6 +1168,16 @@ class HybridDBReadonlyTx implements HyperDBTx {
       return tx ?? tracePrimary;
     }.bind(this);
     const uncached = hybridDB.isUncached(table);
+    const cachedRows = yield* scanCachedWithoutLock(
+      state,
+      withDriverTraceContextTrait(cache, traceContext),
+      selectEvent,
+      table,
+      indexName,
+      clauses,
+      selectOptions,
+    );
+    if (cachedRows) return cachedRows;
 
     return yield* withHybridLock(state, function* () {
       return yield* hybridIntervalScan(

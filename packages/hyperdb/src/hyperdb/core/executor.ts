@@ -37,6 +37,34 @@ export function* observeSyncExecution<T>(
   };
 }
 
+/** @internal Calls `onAwait` for each command that suspends on a promise. */
+export function* observeAwaits<T>(
+  cmd: Generator<DBCmd, T, unknown>,
+  onAwait: () => void,
+): Generator<DBCmd, T, unknown> {
+  const observe = (
+    result: IteratorResult<DBCmd, T>,
+  ): IteratorResult<DBCmd, T> => {
+    if (
+      !result.done &&
+      isUnwrapCmd(result.value) &&
+      isPromiseLike(result.value.data)
+    ) {
+      onAwait();
+    }
+    return result;
+  };
+  return yield* {
+    [Symbol.iterator]() {
+      return {
+        next: (value?: unknown) => observe(cmd.next(value)),
+        throw: (error: unknown) => observe(cmd.throw(error)),
+        return: (value: T) => observe(cmd.return(value)),
+      };
+    },
+  };
+}
+
 function unexpectedCmdError(cmd: unknown): Error {
   return new HyperDBError(
     "UNSUPPORTED_COMMAND",
@@ -44,7 +72,7 @@ function unexpectedCmdError(cmd: unknown): Error {
   );
 }
 
-const isPromiseLike = <T>(value: unknown): value is PromiseLike<T> => {
+export const isPromiseLike = <T>(value: unknown): value is PromiseLike<T> => {
   if (
     value === null ||
     (typeof value !== "object" && typeof value !== "function")

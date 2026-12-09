@@ -608,6 +608,76 @@ const setSelectSource = (
   }
 };
 
+const scanCoverage = (
+  target: IntervalTarget,
+  cachedIntervals: HybridIntervalCache,
+  additionalCachedIntervals: HybridIntervalCache[] = [],
+) => {
+  const exactCovered = target.exactUniqhashKeys.flatMap((exact) => {
+    const isCovered = [cachedIntervals, ...additionalCachedIntervals].some(
+      (intervals) => {
+        if (intervals.exactKeys.get(target.key)?.has(exact.key)) return true;
+        const knownIds = intervals.knownIds.get(target.key);
+        return knownIds !== undefined && !knownIds.has(exact.key);
+      },
+    );
+
+    return isCovered ? [exact.interval] : [];
+  });
+  const coverLists = [
+    cachedIntervals.get(target.key) ?? [],
+    ...additionalCachedIntervals.map(
+      (intervals) => intervals.get(target.key) ?? [],
+    ),
+    mergeIntervals(exactCovered),
+  ];
+  const uncovered = coverLists.reduce(subtractIntervals, target.intervals);
+  return { coverLists, uncovered };
+};
+
+/**
+ * Serves a scan from the cache alone, or returns undefined when it needs the
+ * primary. It reads only committed cache state, so it needs no lock.
+ */
+export function* cachedIntervalScan<TTable extends TableDefinition>(
+  cache: HyperDB,
+  cachedIntervals: HybridIntervalCache,
+  selectEvent: SelectCommandEvent | undefined,
+  table: TTable,
+  indexName: keyof ExtractIndexes<TTable>,
+  clauses: WhereClause[],
+  selectOptions?: SelectOptions,
+): Generator<DBCmd, ExtractSchema<TTable>[] | undefined> {
+  if (selectOptions?.limit === 0) return [];
+
+  const target = intervalFromClauses(table, indexName as string, clauses);
+  const { uncovered } = scanCoverage(target, cachedIntervals);
+  if (uncovered.length > 0 && selectOptions?.limit === undefined) {
+    return undefined;
+  }
+
+  const rows = yield* cache.intervalScan(
+    table,
+    indexName,
+    clauses,
+    selectOptions,
+  );
+  if (
+    uncovered.length > 0 &&
+    !canServeLimitedResultFromCache(
+      rows as Row[],
+      selectOptions?.limit,
+      uncovered,
+      target.indexCols,
+      selectOptions?.order,
+    )
+  ) {
+    return undefined;
+  }
+  setSelectSource(selectEvent, "in-mem");
+  return rows;
+}
+
 export function* hybridIntervalScan<TTable extends TableDefinition>(
   primary: HyperDB | (() => Generator<DBCmd, HyperDB>),
   cache: HyperDB,
@@ -652,26 +722,11 @@ export function* hybridIntervalScan<TTable extends TableDefinition>(
       selectOptions,
     );
   }
-  const exactCovered = target.exactUniqhashKeys.flatMap((exact) => {
-    const isCovered = [
-      cachedIntervals,
-      ...(options.additionalCachedIntervals ?? []),
-    ].some((intervals) => {
-      if (intervals.exactKeys.get(target.key)?.has(exact.key)) return true;
-      const knownIds = intervals.knownIds.get(target.key);
-      return knownIds !== undefined && !knownIds.has(exact.key);
-    });
-
-    return isCovered ? [exact.interval] : [];
-  });
-  const coverLists = [
-    cachedIntervals.get(target.key) ?? [],
-    ...(options.additionalCachedIntervals ?? []).map(
-      (intervals) => intervals.get(target.key) ?? [],
-    ),
-    mergeIntervals(exactCovered),
-  ];
-  const uncovered = coverLists.reduce(subtractIntervals, target.intervals);
+  const { coverLists, uncovered } = scanCoverage(
+    target,
+    cachedIntervals,
+    options.additionalCachedIntervals,
+  );
 
   if (uncovered.length === 0) {
     setSelectSource(selectEvent, "in-mem");

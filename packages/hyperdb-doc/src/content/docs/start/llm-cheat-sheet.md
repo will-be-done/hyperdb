@@ -31,6 +31,15 @@ state, Redux arrays, or hand-written indexes. It is especially useful for
 offline/local-first apps, sorted collections, reusable client/server data logic,
 and views that should re-run only when the exact index ranges they read change.
 
+## Inspect traces
+
+Use `exposeHyperDBTraces({ record: true })` from `@will-be-done/hyperdb/tracing`
+to inspect traces in the browser console or Playwright. Call
+`globalThis.__hyperdbTraces.traces({ notInMem: true })` to find storage reads
+and commands that awaited. Check `sync` for synchronous completion and
+`awaited` for the first wait. Use `trace(id)` to inspect queries, mutations,
+and the call tree.
+
 ## Package Entry Points
 
 - `@will-be-done/hyperdb`: core APIs such as schemas, validators, selectors,
@@ -430,6 +439,9 @@ pending old or new row values can affect those primary-read portions. Exact
 persistence or when the cache transaction commits, so `byId` and other unique
 equality reads can return from memory while persistence is still pending.
 Write transaction scans reuse coverage already known by the committed cache.
+Reads the cache covers do not take HybridDB's lock: they return the last
+committed state at once, even while a write transaction or a storage read holds
+it. Only reads that go to the primary wait for the lock.
 
 Pass `uncachedTables: [table]` to `new HybridDB(primary, cache, options)` for
 large tables read through bounded queries: their rows never enter the cache,

@@ -7,6 +7,12 @@ import { BptreeInmemDriver } from "../drivers/inmemory/bptree-inmem-driver";
 import { defineTable, type ExtractSchema } from "../schema/table";
 import { v } from "../schema/values";
 import { getTraceDBInfo, nextTraceId } from "./db-info";
+import { summarizeError } from "./serialize";
+import {
+  getTraceActionCount,
+  getTraceMutatedRowCount,
+  getTraceQueriedRowCount,
+} from "./format";
 import {
   defaultTraceOptions,
   getTracerForDB,
@@ -20,7 +26,6 @@ import {
   type SelectTraceInput,
   type SelectCommandEvent,
   type TraceContext,
-  type TraceError,
   type TraceFrame,
   type TraceFrameMeta,
   type TraceStatus,
@@ -41,6 +46,7 @@ export type {
   SelectCommandEvent,
   SelectScanSource,
   SerializableTraceValue,
+  TraceAwait,
   TraceContext,
   TraceError,
   TraceFrame,
@@ -51,10 +57,8 @@ export type {
 } from "../core/tracer";
 export type { TraceDBInfo } from "./db-info";
 
-export type SerializedValue = {
-  text: string;
-  value: unknown;
-};
+export { safeSerialize, summarizeError } from "./serialize";
+export type { SerializedValue } from "./serialize";
 
 export type TraceSortField = "created" | "duration" | "rowsFetched";
 export type TraceSortDir = "asc" | "desc";
@@ -90,6 +94,7 @@ const traceRootsTable = defineTable("hyperdbTraceRoots", {
   ),
   cached: v.boolean(),
   inMem: v.boolean(),
+  sync: v.boolean(),
   selectCount: v.number(),
   queriedRowCount: v.number(),
   hasPendingSelect: v.boolean(),
@@ -124,60 +129,6 @@ export const hydrateTracePayload = (trace: RootTrace): RootTrace => trace;
 
 const wallClockNow = (): number => Date.now();
 
-export const summarizeError = (error: unknown): TraceError => {
-  if (error instanceof Error) {
-    return {
-      name: error.name,
-      message: error.message,
-      stack: error.stack,
-    };
-  }
-
-  return {
-    message: typeof error === "string" ? error : safeSerialize(error).text,
-  };
-};
-
-export const safeSerialize = (value: unknown): SerializedValue => {
-  const seen = new WeakSet<object>();
-
-  try {
-    const json = JSON.stringify(
-      value,
-      (_key, currentValue: unknown) => {
-        if (typeof currentValue === "bigint") {
-          return `${currentValue.toString()}n`;
-        }
-
-        if (typeof currentValue === "function") {
-          return `[Function ${(currentValue as { name?: string }).name || "anonymous"}]`;
-        }
-
-        if (typeof currentValue === "symbol") {
-          return String(currentValue);
-        }
-
-        if (typeof currentValue === "object" && currentValue !== null) {
-          if (seen.has(currentValue)) {
-            return "[Circular]";
-          }
-          seen.add(currentValue);
-        }
-
-        return currentValue;
-      },
-      2,
-    );
-
-    return { text: json ?? String(value), value };
-  } catch (error) {
-    return {
-      text: `[Unserializable: ${summarizeError(error).message}]`,
-      value,
-    };
-  }
-};
-
 const omitUndefined = <T extends Record<string, unknown>>(value: T): T => {
   const next: Record<string, unknown> = {};
   for (const [key, fieldValue] of Object.entries(value)) {
@@ -188,43 +139,16 @@ const omitUndefined = <T extends Record<string, unknown>>(value: T): T => {
   return next as T;
 };
 
-const countActionFrames = (frame: TraceFrame): number =>
-  (frame.kind === "action" ? 1 : 0) +
-  frame.children.reduce((total, child) => total + countActionFrames(child), 0);
-
-const mutationRecordCount = (event: MutationEvent): number | undefined => {
-  if (event.rows !== undefined) return event.rows.length;
-  if (event.newValue !== undefined) return event.newValue.length;
-  if (event.ids !== undefined) return event.ids.length;
-  if (event.oldValue !== undefined) return event.oldValue.length;
-  return undefined;
-};
-
-const getTraceQueriedRowCount = (trace: RootTrace): number =>
-  trace.commandEvents.reduce(
-    (total, event) => total + (event.resultCount ?? 0),
-    0,
-  );
-
 const hasPendingSelect = (trace: RootTrace): boolean =>
   trace.commandEvents.some(
     (event) => event.status === "running" && event.resultCount === undefined,
-  );
-
-const getTraceActionCount = (trace: RootTrace): number =>
-  trace.frames.reduce((total, frame) => total + countActionFrames(frame), 0);
-
-const getTraceMutatedRowCount = (trace: RootTrace): number =>
-  trace.mutationEvents.reduce(
-    (total, event) => total + (mutationRecordCount(event) ?? 0),
-    0,
   );
 
 // A trace is "fully in-mem" when no select fell through to a persistent scan.
 // Mutations commit to the in-memory cache within the trace (the persistent
 // flush happens separately), so inserts/updates/deletes do not disqualify it.
 // A trace that ran no selects at all still counts as in-mem.
-const traceIsFullyInMem = (trace: RootTrace): boolean =>
+export const traceIsFullyInMem = (trace: RootTrace): boolean =>
   trace.commandEvents.every((event) => event.source === "in-mem");
 
 export class HyperDBTraceStore implements HyperDBTracer {
@@ -254,6 +178,12 @@ export class HyperDBTraceStore implements HyperDBTracer {
     return rows
       .map((row) => this.getTracePayload(row.id))
       .filter((trace): trace is RootTrace => trace !== undefined);
+  };
+
+  /** Finished traces, oldest first, including ones not yet batched in. */
+  listTraces = (): RootTrace[] => {
+    this.flushTraceCommits();
+    return this.resolveTraceRows(this.allRows().reverse());
   };
 
   isActive = (): boolean => this.activeActivationCount > 0;
@@ -342,7 +272,8 @@ export class HyperDBTraceStore implements HyperDBTracer {
   startRootTrace = (
     meta: TraceFrameMeta,
     db?: object,
-  ): TraceContext | undefined => startRootTrace(meta, this, db);
+    startedAt?: number,
+  ): TraceContext | undefined => startRootTrace(meta, this, db, startedAt);
 
   enterFramePath = (
     context: TraceContext,
@@ -542,6 +473,7 @@ export class HyperDBTraceStore implements HyperDBTracer {
       status: trace.status,
       cached: trace.frames[0]?.cached === true,
       inMem: traceIsFullyInMem(trace),
+      sync: trace.awaited === undefined,
       selectCount: trace.commandEvents.length,
       queriedRowCount: getTraceQueriedRowCount(trace),
       hasPendingSelect: hasPendingSelect(trace),
@@ -600,6 +532,7 @@ export const startRootTrace = (
   meta: TraceFrameMeta,
   store = hyperDBTraceStore,
   db?: object,
+  startedAt = wallClockNow(),
 ): TraceContext | undefined => {
   if (meta.skipRootTrace) return undefined;
 
@@ -613,7 +546,6 @@ export const startRootTrace = (
     return undefined;
   }
 
-  const startedAt = wallClockNow();
   const rootFrame = createFrame(meta, startedAt);
   const dbInfo = db ? getTraceDBInfo(db) : undefined;
   const trace: RootTrace = {

@@ -34,7 +34,7 @@
     "goober": "^2.1.18"
   },
   "peerDependencies": {
-    "@will-be-done/hyperdb": ">=0.11.0 <1.0.0",
+    "@will-be-done/hyperdb": ">=0.15.0 <1.0.0",
     "react": ">=18.0.0",
     "react-dom": ">=18.0.0"
   },

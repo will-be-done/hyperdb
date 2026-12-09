@@ -65,7 +65,11 @@ Each selector and action run produces a root trace. Open one to see:
 - `HybridDB` read source labels: `in-mem` for the memory cache, `persist` for the
   primary store.
 
-The trace list can be sorted by creation time, duration, or rows fetched. The
+The trace list can be sorted by creation time, duration, or rows fetched.
+Options has two filters: "Skip cached selectors", and "Only not in-mem", which
+keeps traces that awaited or read the primary store. The chosen database is
+remembered across reloads by its label, and selected again once a database with
+that label registers. The
 rows fetched sort uses the total rows returned by all select events in a trace,
 which makes broad scans and high-fanout selectors easier to spot.
 
@@ -73,6 +77,14 @@ Trace rows are tagged with an `in-mem` badge when no select fell through to a
 primary-store scan; every read in that trace was served from the `HybridDB`
 memory cache. Mutations do not remove the badge, because HybridDB flushes writes
 to the primary store separately from read tracing.
+
+Trace rows get an `awaited` badge when the command waited on a promise: a
+storage read (including the old-row lookup of an `upsert` or `delete`), a
+transaction that could not start right away because another one held the lock,
+or a commit that awaited storage. A trace without it finished synchronously,
+which is what a user-triggered action should do in a `HybridDB` app: the
+change is visible in the same frame. The Overview tab names what the command
+waited on first, such as `select tasks byId` or `begin`.
 
 The details pane keeps the active tab while you move between traces, so you can
 compare Overview, Queries, Mutations, or Call Tree output without reselecting
@@ -97,6 +109,46 @@ store.
   the ranges it scanned. Broad ranges naturally overlap more writes.
 - **Nested work.** Composed selectors and actions appear as child frames, so you
   can see whether time is spent in the root command or in a helper it called.
+
+## Reading traces from code
+
+`exposeHyperDBTraces()` puts an inspector on `globalThis.__hyperdbTraces` that
+answers what the devtool shows, as JSON. Tests, coding agents, and the browser
+console can use it without the UI; in Playwright, call it through
+`page.evaluate`.
+
+```ts
+import { exposeHyperDBTraces } from "@will-be-done/hyperdb/tracing";
+
+exposeHyperDBTraces({ record: true }); // record: trace without the devtool open
+```
+
+The store keeps the newest 1000 traces. A step that runs many selectors can
+push the trace you want out; pass `maxTraces` to keep more, either to
+`exposeHyperDBTraces({ record: true, maxTraces: 10_000 })` or later to
+`__hyperdbTraces.record({ maxTraces })`.
+
+```js
+__hyperdbTraces.help(); // the API below, with the meaning of each field
+__hyperdbTraces.dbs(); // [{ id, label, traceCount }]
+__hyperdbTraces.traces({ name: "createTask", notInMem: true });
+// newest first: [{ id, name, kind, dbLabel, status, durationMs, sync, inMem,
+//   cached, awaited: { op, tableName, index }, selectCount, queriedRowCount,
+//   actionCount, mutatedRowCount, persistSelects }]
+__hyperdbTraces.trace(id, { rows: true });
+// the summary plus arg, queries (SQL-like, with source and rows), mutations
+// (with old and new rows), callTree as indented text, and tree as JSON
+__hyperdbTraces.clear();
+```
+
+`traces()` takes the devtool's filters and sorts: `name`, `nameIncludes`,
+`kind`, `db` (an id or label), `status`, `notInMem`, `skipCached`,
+`sort` (`"created"`, `"duration"`, `"rowsFetched"`), `dir`, and `limit`
+(50 by default).
+
+`sync` is true when the command finished without awaiting anything; `awaited`
+says what it waited on first. `inMem` is true when every select was served from
+memory.
 
 ### Per-DB tracer
 

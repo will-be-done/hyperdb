@@ -29,6 +29,7 @@ export type TraceSummary = {
   status: RootTrace["status"];
   cached: boolean;
   inMem: boolean;
+  sync: boolean;
   selectCount: number;
   queriedRowCount: number;
   hasPendingSelect: boolean;
@@ -74,6 +75,7 @@ function* selectTraceRows({
   dbKey,
   kind,
   skipCached,
+  notInMem,
 }: {
   maxTraces: number;
   sortField: TraceSortField;
@@ -81,6 +83,7 @@ function* selectTraceRows({
   dbKey?: string;
   kind?: TraceQueryKind;
   skipCached?: boolean;
+  notInMem?: boolean;
 }): SelectorGenerator<TraceRootRow[]> {
   const limit = normalizedLimit(maxTraces);
   let queryLimit = limit;
@@ -93,7 +96,7 @@ function* selectTraceRows({
       dbKey,
     });
     const filteredRows = rows.filter((row) =>
-      traceRowMatchesFilters(row, { kind, skipCached }),
+      traceRowMatchesFilters(row, { kind, skipCached, notInMem }),
     );
 
     if (filteredRows.length >= limit || rows.length < queryLimit) {
@@ -144,13 +147,16 @@ const traceRowMatchesFilters = (
   {
     kind,
     skipCached,
+    notInMem,
   }: {
     kind?: TraceQueryKind;
     skipCached?: boolean;
+    notInMem?: boolean;
   },
 ): boolean =>
   (kind === undefined || row.kind === kind) &&
-  (skipCached !== true || row.cached !== true);
+  (skipCached !== true || row.cached !== true) &&
+  (notInMem !== true || !row.inMem || !row.sync);
 
 const traceSummaryFromRow = (row: TraceRootRow): TraceSummary => ({
   id: row.id,
@@ -163,6 +169,7 @@ const traceSummaryFromRow = (row: TraceRootRow): TraceSummary => ({
   status: row.status,
   cached: row.cached,
   inMem: row.inMem,
+  sync: row.sync,
   selectCount: row.selectCount,
   queriedRowCount: row.queriedRowCount,
   hasPendingSelect: row.hasPendingSelect,
@@ -201,6 +208,7 @@ export const traceStoreTraceSelection = selector({
     kind: v.union(v.literal("all"), v.literal("selector"), v.literal("action")),
     dbKey: v.optional(v.string()),
     skipCached: v.boolean(),
+    notInMem: v.optional(v.boolean()),
     sortField: v.union(
       v.literal("created"),
       v.literal("duration"),
@@ -215,6 +223,7 @@ export const traceStoreTraceSelection = selector({
     kind,
     dbKey,
     skipCached,
+    notInMem,
     sortField,
     sortDir,
     selectedTraceId,
@@ -227,6 +236,7 @@ export const traceStoreTraceSelection = selector({
       sortDir,
       kind: kind === "all" ? undefined : kind,
       skipCached,
+      notInMem,
     });
     const selectedRow =
       rows.find((row) => row.id === selectedTraceId) ??

@@ -104,6 +104,26 @@ The devtool surfaces this in two places:
 - trace rows get an `in-mem` badge when every select was served from memory
 - call tree operations show `in-mem` or `persist` badges per select
 
+`inMem` misses awaits that are not traced selects: an `upsert`/`delete` that
+reads its old row from storage, a `beginTx` that waits for another
+transaction, or an async commit. So the runner also records the first promise a
+root command awaited as `RootTrace.awaited` (`observeAwaits` in
+`core/executor.ts`), and `dispatchAction` passes the `beginTx` wait in as
+`priorAwait` and runs the commit as the runner's `finish` step so it falls
+inside the trace. Trace rows carry `sync` (`awaited === undefined`); the
+devtool shows an `awaited` badge and the cause in Overview.
+`exposeHyperDBTraces()` (`tracing/inspector.ts`) puts `__hyperdbTraces` on
+`globalThis` so agents and tests can inspect trace summaries, queries,
+mutations, and call trees. The DB registry uses `__hyperdb`. Query formatting, call tree
+building, and mutation diffs live in core `tracing/format.ts` and are shared by
+the panel and the inspector; change them there so both stay identical.
+
+"Only not in-mem" keeps rows with `!inMem || !sync`. The selected DB is stored
+by ID for remounts in the same page. On reload, database IDs change, and the panel
+matches the saved label and ordinal. For registered databases, the ordinal
+follows registration order. The panel restores the saved choice once a match
+appears.
+
 The trace list also has a "skip cached" filter, which hides fully cached traces
 when you want to focus on reads that touched persistent storage.
 

@@ -413,6 +413,14 @@ The coverage report is written to `packages/hyperdb/coverage/`; open
 - [LLM Cheat Sheet](https://hyperdb.will-be-done.app/start/llm-cheat-sheet/): compact context to paste into another project
 - [Storage Drivers](https://hyperdb.will-be-done.app/runtime/drivers/): in-memory, IndexedDB, SQLite
 - [Devtools & Tracing](https://hyperdb.will-be-done.app/integrations/devtools/): inspect selector runs and mutations
+
+Use `exposeHyperDBTraces({ record: true })` from `@will-be-done/hyperdb/tracing`
+to inspect traces in the browser console or Playwright. Call
+`globalThis.__hyperdbTraces.traces({ notInMem: true })` to find storage reads
+and commands that awaited. Check `sync` for synchronous completion and
+`awaited` for the first wait. Use `trace(id)` to inspect queries, mutations,
+and the call tree.
+
 - [Building a Sync Engine](https://hyperdb.will-be-done.app/guides/sync-engine/): share change-tracking code across client and server
 
 > On the server the persistent store is SQLite today (MongoDB and PostgreSQL are

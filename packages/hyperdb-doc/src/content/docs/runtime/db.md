@@ -210,8 +210,8 @@ cached, so later selectors over other indexes can read from memory.
 wrappers such as `SubscribableDB`; DBs that do not have a preload layer
 implement it as a no-op.
 
-A preload holds the runtime's lock, so other reads and writes wait until it
-finishes. To preload in the background while the app is in use, set `pageSize`
+A preload holds the runtime's lock, so writes and reads that need storage wait
+until it finishes; reads of ranges already cached do not. To preload in the background while the app is in use, set `pageSize`
 on a spec:
 
 ```ts

@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { runCommandGenerator } from "../runner";
-import { execMaybeAsync, execSync } from "../../core/executor";
+import { execMaybeAsync, execSync, observeAwaits } from "../../core/executor";
 import type { HyperDB } from "../../core/contracts";
 import type { DBCmd } from "../async";
 import type { Trait } from "../../core/primitives";
@@ -183,18 +183,23 @@ function* dispatchAction<TReturn>(
       getDriverTraceContextForDB(db),
     ),
   );
-  const tx = yield* actionDB.beginTx();
+  const startedAt = Date.now();
+  let beginAwaited = false;
+  const tx = yield* observeAwaits(actionDB.beginTx(), () => {
+    beginAwaited = true;
+  });
 
   let isCommitted = false;
   try {
-    const result = yield* runCommandGenerator(tx, action, {
+    return yield* runCommandGenerator(tx, action, {
       allowWrites: true,
+      startedAt,
+      priorAwait: beginAwaited ? { op: "begin" } : undefined,
+      finish: function* () {
+        yield* tx.commit();
+        isCommitted = true;
+      },
     });
-
-    yield* tx.commit();
-    isCommitted = true;
-
-    return result;
   } finally {
     if (!isCommitted) {
       yield* tx.rollback();
