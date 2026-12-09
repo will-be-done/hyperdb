@@ -599,10 +599,16 @@ export class HybridDB implements HyperDB {
     return yield* withHybridLock(state, function* () {
       // The cache holds the newest value of a row whose write has not reached
       // the primary yet.
-      const plans = reads.flatMap(({ table, ids }) => {
-        if (isUncached(table)) return [];
+      const idsByTable = new Map<TableDefinition, Set<string>>();
+      for (const { table, ids } of reads) {
+        if (isUncached(table)) continue;
+        const tableIds = idsByTable.get(table) ?? new Set();
+        for (const id of ids) tableIds.add(id);
+        idsByTable.set(table, tableIds);
+      }
+      const plans = [...idsByTable].flatMap(([table, ids]) => {
         const pending = pendingRowIds(state.persistence, table);
-        const refreshed = [...new Set(ids)].filter((id) => !pending.has(id));
+        const refreshed = [...ids].filter((id) => !pending.has(id));
         return refreshed.length === 0 ? [] : [{ table, ids: refreshed }];
       });
       if (plans.length === 0) return [];
@@ -665,9 +671,11 @@ export class HybridDB implements HyperDB {
       if (changes.some((c) => c.upserts.length + c.deletes.length > 0)) {
         const cacheTx = yield* cacheDB.beginTx("readwrite");
         try {
-          for (const { table, upserts, deletes, replaced } of changes) {
+          for (const { table, deletes, replaced } of changes) {
             const removed = [...deletes, ...replaced.map((row) => row.id)];
             if (removed.length > 0) yield* cacheTx.delete(table, removed);
+          }
+          for (const { table, upserts } of changes) {
             if (upserts.length > 0) {
               // Stored rows are valid write input.
               yield* cacheTx.upsert(table, upserts as never[]);

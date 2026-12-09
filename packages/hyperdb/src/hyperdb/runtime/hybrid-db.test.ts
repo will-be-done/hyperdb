@@ -524,10 +524,22 @@ describe("HybridDB", () => {
     const firstStored = { ...first, slug: second.slug };
     await otherWriter.upsert(tasksTable, [firstStored]);
 
-    await execAsync(
-      hybrid.refresh([{ table: tasksTable, ids: [first.id, second.id] }]),
+    const ops = await execAsync(
+      hybrid.refresh([
+        { table: tasksTable, ids: [first.id] },
+        { table: tasksTable, ids: [second.id, first.id] },
+      ]),
     );
 
+    expect(ops).toEqual([
+      {
+        type: "upsert",
+        table: tasksTable,
+        oldValue: first,
+        newValue: firstStored,
+      },
+      { type: "delete", table: tasksTable, oldValue: second },
+    ]);
     await expect(db.intervalScan(tasksTable, "byIds", [{}])).resolves.toEqual([
       firstStored,
     ]);
