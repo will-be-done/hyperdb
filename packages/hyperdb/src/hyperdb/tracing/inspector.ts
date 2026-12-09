@@ -2,6 +2,7 @@ import type {
   RootTrace,
   SelectScanSource,
   TraceAwait,
+  TraceError,
   TraceKind,
   TraceStatus,
 } from "../core/tracer";
@@ -102,6 +103,7 @@ export type TraceMutation = {
   status: TraceStatus;
   count?: number;
   durationMs?: number;
+  error?: TraceError;
   /** Inserted, deleted, and old/new rows, with `trace(id, { rows: true })`. */
   sections?: MutationDisplaySection[];
 };
@@ -295,6 +297,7 @@ const detail = (trace: RootTrace, withRows: boolean): TraceDetail => {
       tableName: event.tableName,
       status: event.status,
       count: mutationRecordCount(event),
+      error: event.error,
       durationMs: event.durationMs,
       ...(withRows
         ? {

@@ -20,12 +20,12 @@ export const summarizeError = (error: unknown): TraceError => {
 };
 
 export const safeSerialize = (value: unknown): SerializedValue => {
-  const seen = new WeakSet<object>();
+  const ancestors: object[] = [];
 
   try {
     const json = JSON.stringify(
       value,
-      (_key, currentValue: unknown) => {
+      function (this: unknown, _key, currentValue: unknown) {
         if (typeof currentValue === "bigint") {
           return `${currentValue.toString()}n`;
         }
@@ -39,10 +39,13 @@ export const safeSerialize = (value: unknown): SerializedValue => {
         }
 
         if (typeof currentValue === "object" && currentValue !== null) {
-          if (seen.has(currentValue)) {
+          while (ancestors.length > 0 && ancestors.at(-1) !== this) {
+            ancestors.pop();
+          }
+          if (ancestors.includes(currentValue)) {
             return "[Circular]";
           }
-          seen.add(currentValue);
+          ancestors.push(currentValue);
         }
 
         return currentValue;

@@ -113,15 +113,15 @@ root command awaited as `RootTrace.awaited` (`observeAwaits` in
 inside the trace. Trace rows carry `sync` (`awaited === undefined`); the
 devtool shows an `awaited` badge and the cause in Overview.
 `exposeHyperDBTraces()` (`tracing/inspector.ts`) puts `__hyperdbTraces` on
-`globalThis` so agents and tests can read everything the panel shows. It cannot
-use `__hyperdb`, which the DB registry owns. Query formatting, call tree
+`globalThis` so agents and tests can inspect trace summaries, queries,
+mutations, and call trees. The DB registry uses `__hyperdb`. Query formatting, call tree
 building, and mutation diffs live in core `tracing/format.ts` and are shared by
 the panel and the inspector; change them there so both stay identical.
 
 "Only not in-mem" keeps rows with `!inMem || !sync`. The selected DB is stored
 as `{ label, ordinal }` among DBs with that label, because DB ids are random per
-load; the panel applies it whenever a matching DB appears until the user picks
-another.
+load. The ordinal follows registration order for registered databases. The panel
+restores the saved choice once a match appears.
 
 The trace list also has a "skip cached" filter, which hides fully cached traces
 when you want to focus on reads that touched persistent storage.

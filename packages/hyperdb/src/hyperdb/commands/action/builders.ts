@@ -183,6 +183,7 @@ function* dispatchAction<TReturn>(
       getDriverTraceContextForDB(db),
     ),
   );
+  const startedAt = Date.now();
   let beginAwaited = false;
   const tx = yield* observeAwaits(actionDB.beginTx(), () => {
     beginAwaited = true;
@@ -192,6 +193,7 @@ function* dispatchAction<TReturn>(
   try {
     return yield* runCommandGenerator(tx, action, {
       allowWrites: true,
+      startedAt,
       priorAwait: beginAwaited ? { op: "begin" } : undefined,
       finish: function* () {
         yield* tx.commit();

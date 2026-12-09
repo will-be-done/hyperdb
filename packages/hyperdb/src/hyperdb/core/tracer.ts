@@ -158,7 +158,11 @@ export type MutationTracePatch = Partial<
 >;
 
 export interface HyperDBTracer {
-  startRootTrace(meta: TraceFrameMeta, db?: object): TraceContext | undefined;
+  startRootTrace(
+    meta: TraceFrameMeta,
+    db?: object,
+    startedAt?: number,
+  ): TraceContext | undefined;
   enterFramePath(
     context: TraceContext,
     path: TraceFrameMeta[] | undefined,

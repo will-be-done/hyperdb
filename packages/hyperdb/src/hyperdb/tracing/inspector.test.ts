@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DB, execAsync } from "../db";
 import {
   createAction,
@@ -14,7 +14,8 @@ import { defineTable } from "../schema/table";
 import { v } from "../schema/values";
 import { createSqlJsAsyncDriver } from "../test-utils/sql-js-driver";
 import { createTraceInspector, exposeHyperDBTraces } from "./inspector";
-import { HyperDBTraceStore } from "./store";
+import { createTraceFrameMeta } from "../core/tracer";
+import { endTraceSuccess, HyperDBTraceStore } from "./store";
 
 const notesTable = defineTable("inspectorNotes", {
   id: v.string(),
@@ -133,12 +134,23 @@ describe("trace inspector", () => {
     const db = await createHybrid({ preload: true });
     const tx = await execAsync(db.beginTx());
 
-    const pending = dispatchMaybeAsync(db, addNote({ id: "n2" }));
-    await execAsync(tx.commit());
-    await pending;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(100);
+    try {
+      const pending = dispatchMaybeAsync(db, addNote({ id: "n2" }));
+      clock.mockReturnValue(200);
+      await execAsync(tx.commit());
+      await pending;
+    } finally {
+      clock.mockRestore();
+    }
 
     expect(traces("addNote")).toEqual([
-      expect.objectContaining({ sync: false, awaited: { op: "begin" } }),
+      expect.objectContaining({
+        sync: false,
+        awaited: { op: "begin" },
+        startedAt: 100,
+        durationMs: 100,
+      }),
     ]);
   });
 
@@ -202,6 +214,23 @@ describe("trace inspector", () => {
       "  select inspectorNotes.byId  1 row  in-mem",
       "  upsert inspectorNotes  1 row",
     ]);
+  });
+
+  it("preserves shared arguments and marks cycles", () => {
+    const shared = { value: 1 };
+    const arg = { left: shared, right: shared, self: {} };
+    arg.self = arg;
+    const context = store.startRootTrace(
+      createTraceFrameMeta("action", "sharedArgs", arg),
+    )!;
+    endTraceSuccess(context);
+
+    const inspector = createTraceInspector(store);
+    expect(inspector.trace(context.trace.id)?.arg).toEqual({
+      left: shared,
+      right: shared,
+      self: "[Circular]",
+    });
   });
 
   it("lists DBs with their trace counts", async () => {

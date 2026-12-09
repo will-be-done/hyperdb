@@ -31,6 +31,15 @@ state, Redux arrays, or hand-written indexes. It is especially useful for
 offline/local-first apps, sorted collections, reusable client/server data logic,
 and views that should re-run only when the exact index ranges they read change.
 
+## Inspect traces
+
+Use `exposeHyperDBTraces({ record: true })` from `@will-be-done/hyperdb/tracing`
+to inspect traces in the browser console or Playwright. Call
+`globalThis.__hyperdbTraces.traces({ notInMem: true })` to find storage reads
+and commands that awaited. Check `sync` for synchronous completion and
+`awaited` for the first wait. Use `trace(id)` to inspect queries, mutations,
+and the call tree.
+
 ## Package Entry Points
 
 - `@will-be-done/hyperdb`: core APIs such as schemas, validators, selectors,

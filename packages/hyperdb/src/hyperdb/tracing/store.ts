@@ -272,7 +272,8 @@ export class HyperDBTraceStore implements HyperDBTracer {
   startRootTrace = (
     meta: TraceFrameMeta,
     db?: object,
-  ): TraceContext | undefined => startRootTrace(meta, this, db);
+    startedAt?: number,
+  ): TraceContext | undefined => startRootTrace(meta, this, db, startedAt);
 
   enterFramePath = (
     context: TraceContext,
@@ -531,6 +532,7 @@ export const startRootTrace = (
   meta: TraceFrameMeta,
   store = hyperDBTraceStore,
   db?: object,
+  startedAt = wallClockNow(),
 ): TraceContext | undefined => {
   if (meta.skipRootTrace) return undefined;
 
@@ -544,7 +546,6 @@ export const startRootTrace = (
     return undefined;
   }
 
-  const startedAt = wallClockNow();
   const rootFrame = createFrame(meta, startedAt);
   const dbInfo = db ? getTraceDBInfo(db) : undefined;
   const trace: RootTrace = {

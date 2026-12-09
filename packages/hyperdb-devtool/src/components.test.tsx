@@ -489,7 +489,7 @@ describe("HyperDBDevtools", () => {
     const html = renderToString(<HyperDBDevtoolsPanel db={db} />);
 
     expect(html).toContain("awaitedAction");
-    expect(html).toContain("awaited");
+    expect(html).toContain("Waited on storage, a lock, or an async commit");
     expect(html).not.toContain("instantAction");
   });
 
@@ -524,6 +524,43 @@ describe("HyperDBDevtools", () => {
       root.unmount();
     });
     host.remove();
+  });
+
+  it("restores a same-name database even when it has the newest trace", async () => {
+    localStorage.setItem(
+      "hyperdb-devtools-selected-db",
+      JSON.stringify({ label: "Twin", ordinal: 1 }),
+    );
+    restoreGlobalFns.push(() =>
+      localStorage.removeItem("hyperdb-devtools-selected-db"),
+    );
+    const first = createDB("Twin");
+    const second = createDB("Twin");
+    activateTraceStore();
+    for (const db of [first, second]) {
+      endTraceSuccess(
+        startRootTrace(
+          createTraceFrameMeta("selector", "twinSelector", undefined),
+          hyperDBTraceStore,
+          db,
+        )!,
+      );
+    }
+    hyperDBTraceStore.flushTraceCommits();
+    deactivateActivatedTraceStore();
+
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(<HyperDBDevtoolsPanel db={first} />);
+      });
+      expect(host.querySelector("select")?.value).toBe(second.getId());
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
   });
 
   it("keeps an explicit db prop as the active database when others are discovered", () => {

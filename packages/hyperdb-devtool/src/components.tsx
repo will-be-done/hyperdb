@@ -354,6 +354,18 @@ type TraceDBOption = {
   traceCount: number;
 };
 
+const dbIdsForLabel = (options: TraceDBOption[], label: string): string[] => {
+  const ids = new Set(
+    options
+      .filter((option) => option.label === label)
+      .map((option) => option.id),
+  );
+  const registeredIds = getRegisteredHyperDBs()
+    .map((db) => db.id)
+    .filter((id) => ids.delete(id));
+  return [...registeredIds, ...[...ids].sort()];
+};
+
 const dbChoiceOf = (
   options: TraceDBOption[],
   id: string,
@@ -362,9 +374,7 @@ const dbChoiceOf = (
   if (!option) return undefined;
   return {
     label: option.label,
-    ordinal: options
-      .filter((item) => item.label === option.label)
-      .findIndex((item) => item.id === id),
+    ordinal: dbIdsForLabel(options, option.label).indexOf(id),
   };
 };
 
@@ -372,9 +382,7 @@ const dbIdOfChoice = (
   options: TraceDBOption[],
   choice: StoredDBChoice | undefined,
 ): string | undefined =>
-  choice
-    ? options.filter((item) => item.label === choice.label)[choice.ordinal]?.id
-    : undefined;
+  choice ? dbIdsForLabel(options, choice.label)[choice.ordinal] : undefined;
 
 const traceDBId = (trace: TraceSummary): string => trace.dbId ?? unassignedDBId;
 

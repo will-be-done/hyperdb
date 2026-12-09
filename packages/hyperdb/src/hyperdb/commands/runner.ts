@@ -83,6 +83,7 @@ export type CommandRunnerOptions = {
   asyncInSync?: { error?: unknown };
   // An await before the run, such as waiting for the transaction to begin.
   priorAwait?: TraceAwait;
+  startedAt?: number;
   // Runs after the handler and inside the root trace, such as a commit, so the
   // trace covers it. Skipped when the handler fails.
   finish?: () => Generator<DBCmd, void, unknown>;
@@ -495,10 +496,11 @@ export function* runCommandGenerator<TReturn>(
       : tracer?.startRootTrace(
           generatorMeta ?? anonymousTraceMeta(),
           driverScopedDB,
+          options.startedAt,
         ));
   const ownsTraceContext = traceContext !== undefined && !options.traceContext;
   // Root-only steps; nested runs inherit the rest.
-  const { finish, priorAwait, ...inherited } = options;
+  const { finish, priorAwait, startedAt: _, ...inherited } = options;
   if (ownsTraceContext && priorAwait) {
     recordTraceAwait(traceContext, priorAwait);
   }
