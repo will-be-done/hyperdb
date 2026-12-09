@@ -526,16 +526,29 @@ describe("HyperDBDevtools", () => {
     host.remove();
   });
 
-  it("restores a same-name database even when it has the newest trace", async () => {
+  it.each([
+    {
+      scenario: "the selected database has the newest trace",
+      closeFirst: false,
+    },
+    {
+      scenario: "another database closes with retained traces",
+      closeFirst: true,
+    },
+  ])("restores a same-name database when $scenario", async ({ closeFirst }) => {
+    const first = createDB("Twin");
+    const second = createDB("Twin");
     localStorage.setItem(
       "hyperdb-devtools-selected-db",
-      JSON.stringify({ label: "Twin", ordinal: 1 }),
+      JSON.stringify({
+        label: "Twin",
+        ordinal: 1,
+        ...(closeFirst && { id: second.getId() }),
+      }),
     );
     restoreGlobalFns.push(() =>
       localStorage.removeItem("hyperdb-devtools-selected-db"),
     );
-    const first = createDB("Twin");
-    const second = createDB("Twin");
     activateTraceStore();
     for (const db of [first, second]) {
       endTraceSuccess(
@@ -548,6 +561,7 @@ describe("HyperDBDevtools", () => {
     }
     hyperDBTraceStore.flushTraceCommits();
     deactivateActivatedTraceStore();
+    if (closeFirst) execSync(first.close());
 
     const host = document.createElement("div");
     document.body.append(host);

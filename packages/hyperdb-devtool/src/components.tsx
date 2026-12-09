@@ -226,7 +226,7 @@ const writeStoredNotInMem = (notInMem: boolean): void => {
 
 // DB ids change on every load, so a choice is stored as the DB's label and its
 // position among DBs sharing that label.
-type StoredDBChoice = { label: string; ordinal: number };
+type StoredDBChoice = { id?: string; label: string; ordinal: number };
 
 const selectedDBKey = "hyperdb-devtools-selected-db";
 
@@ -373,6 +373,7 @@ const dbChoiceOf = (
   const option = options.find((item) => item.id === id);
   if (!option) return undefined;
   return {
+    id,
     label: option.label,
     ordinal: dbIdsForLabel(options, option.label).indexOf(id),
   };
@@ -381,8 +382,13 @@ const dbChoiceOf = (
 const dbIdOfChoice = (
   options: TraceDBOption[],
   choice: StoredDBChoice | undefined,
-): string | undefined =>
-  choice ? dbIdsForLabel(options, choice.label)[choice.ordinal] : undefined;
+): string | undefined => {
+  if (!choice) return undefined;
+  const exactMatch = options.find(
+    (option) => option.id === choice.id && option.label === choice.label,
+  );
+  return exactMatch?.id ?? dbIdsForLabel(options, choice.label)[choice.ordinal];
+};
 
 const traceDBId = (trace: TraceSummary): string => trace.dbId ?? unassignedDBId;
 

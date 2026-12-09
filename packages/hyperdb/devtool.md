@@ -119,9 +119,10 @@ building, and mutation diffs live in core `tracing/format.ts` and are shared by
 the panel and the inspector; change them there so both stay identical.
 
 "Only not in-mem" keeps rows with `!inMem || !sync`. The selected DB is stored
-as `{ label, ordinal }` among DBs with that label, because DB ids are random per
-load. The ordinal follows registration order for registered databases. The panel
-restores the saved choice once a match appears.
+by ID for remounts in the same page. On reload, database IDs change, and the panel
+matches the saved label and ordinal. For registered databases, the ordinal
+follows registration order. The panel restores the saved choice once a match
+appears.
 
 The trace list also has a "skip cached" filter, which hides fully cached traces
 when you want to focus on reads that touched persistent storage.
