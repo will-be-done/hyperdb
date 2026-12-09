@@ -33,7 +33,9 @@ import {
   withDriverTraceContextTrait,
   withTraceContextTrait,
   withoutInternalTraits,
+  recordTraceAwait,
   type HyperDBTracer,
+  type TraceAwait,
   type TraceContext,
   type TraceFrame,
 } from "../core/tracer";
@@ -43,7 +45,7 @@ import {
   wrapGeneratorWithExistingTracePath,
 } from "../tracing/metadata";
 import { HyperDBError } from "../core/errors";
-import { observeSyncExecution } from "../core/executor";
+import { observeAwaits, observeSyncExecution } from "../core/executor";
 
 export type ChildMemoEntry = {
   selectRangeCmds: SelectRangeCmd[];
@@ -79,6 +81,11 @@ export type CommandRunnerOptions = {
   // Records a sync run that reached async storage, so a nested handler that
   // catches or replaces that error cannot hide it from the outer run.
   asyncInSync?: { error?: unknown };
+  // An await before the run, such as waiting for the transaction to begin.
+  priorAwait?: TraceAwait;
+  // Runs after the handler and inside the root trace, such as a commit, so the
+  // trace covers it. Skipped when the handler fails.
+  finish?: () => Generator<DBCmd, void, unknown>;
 };
 
 const argsKeyOf = (args: unknown): string | undefined => {
@@ -437,6 +444,22 @@ function* forwardToExecutor(cmd: DBCmd): Generator<DBCmd, unknown, unknown> {
   return yield cmd;
 }
 
+const awaitCauseOf = (cmd: unknown): TraceAwait => {
+  if (isSelectRangeCmd(cmd)) {
+    return { op: "select", tableName: cmd.table.tableName, index: cmd.index };
+  }
+  if (isInsertActionCmd(cmd)) {
+    return { op: "insert", tableName: cmd.table.tableName };
+  }
+  if (isUpsertActionCmd(cmd)) {
+    return { op: "upsert", tableName: cmd.table.tableName };
+  }
+  if (isDeleteActionCmd(cmd)) {
+    return { op: "delete", tableName: cmd.table.tableName };
+  }
+  return { op: "other" };
+};
+
 const runCommand: CommandHandler<unknown> = (cmd, ctx) => {
   if (isSelectRangeCmd(cmd)) return runSelectRange(cmd, ctx);
   if (isRunSelectorCmd(cmd)) return runSelector(cmd, ctx);
@@ -474,15 +497,18 @@ export function* runCommandGenerator<TReturn>(
           driverScopedDB,
         ));
   const ownsTraceContext = traceContext !== undefined && !options.traceContext;
+  // Root-only steps; nested runs inherit the rest.
+  const { finish, priorAwait, ...inherited } = options;
+  if (ownsTraceContext && priorAwait) {
+    recordTraceAwait(traceContext, priorAwait);
+  }
   const scopedDB = traceContext
     ? withTraceContextTrait(driverScopedDB, traceContext)
     : driverScopedDB;
 
   // A root run starts the shared state; nested runs inherit it.
   const asyncInSync = options.asyncInSync ?? {};
-  const runOptions = options.asyncInSync
-    ? options
-    : { ...options, asyncInSync };
+  const runOptions = { ...inherited, asyncInSync };
 
   // Shared by every command of this run; only traceFrame changes per command,
   // and a handler finishes before the next command starts.
@@ -508,9 +534,17 @@ export function* runCommandGenerator<TReturn>(
         : undefined;
       let value: unknown;
       try {
-        value = yield* observeSyncExecution(runCommand(cmd, ctx), (error) => {
-          asyncInSync.error ??= error;
-        });
+        const run = runCommand(cmd, ctx);
+        value = yield* observeSyncExecution(
+          traceContext
+            ? observeAwaits(run, () =>
+                recordTraceAwait(traceContext, awaitCauseOf(cmd)),
+              )
+            : run,
+          (error) => {
+            asyncInSync.error ??= error;
+          },
+        );
       } catch (error) {
         // Raise the failure at the handler's `yield*`, so its try/catch and
         // finally blocks see it. An uncaught error still propagates below.
@@ -523,6 +557,14 @@ export function* runCommandGenerator<TReturn>(
     // The sync run is aborted even if the handler caught the error: it must
     // not commit or become a cached selector result.
     if (asyncInSync.error) throw asyncInSync.error;
+
+    if (finish) {
+      yield* traceContext
+        ? observeAwaits(finish(), () =>
+            recordTraceAwait(traceContext, { op: "commit" }),
+          )
+        : finish();
+    }
 
     if (ownsTraceContext) {
       tracer?.endTraceSuccess(traceContext);

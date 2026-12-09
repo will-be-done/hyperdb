@@ -13,6 +13,18 @@ import {
 } from "@will-be-done/hyperdb/react";
 import type { SubscribableDB } from "@will-be-done/hyperdb";
 import {
+  formatCallTreeOperation,
+  formatSelectQuery,
+  getCallTreeOperationsFromLookup,
+  getMutationDisplay,
+  getTraceActionCount,
+  getTraceMutatedRowCount,
+  getTraceQueriedRowCount,
+  groupCallTreeEvents,
+  idOrder,
+  mutationRecordCount,
+  type CallTreeOperation,
+  type CallTreeOperationLookup,
   getRegisteredHyperDBs,
   getTraceDBInfo,
   hyperDBTraceStore,
@@ -26,7 +38,6 @@ import {
   type TraceSortDir,
   type TraceSortField,
   type TraceDBInfo,
-  type TraceFrame,
   type TraceStatus,
 } from "@will-be-done/hyperdb/tracing";
 import {
@@ -34,6 +45,17 @@ import {
   traceStoreTraces,
   type TraceSummary,
 } from "./traces";
+
+export {
+  formatCallTreeOperation,
+  formatSelectQuery,
+  getCallTreeOperations,
+  getMutationDisplay,
+  getTraceActionCount,
+  getTraceMutatedRowCount,
+  getTraceQueriedRowCount,
+  type MutationDisplaySection,
+} from "@will-be-done/hyperdb/tracing";
 
 setup(React.createElement);
 
@@ -72,7 +94,6 @@ type DevtoolsPanelInnerProps = HyperDBDevtoolsPanelProps & {
 const storageKey = "hyperdb-devtools-open";
 const unassignedDBId = unassignedTraceDBKey;
 const mutationEventBatchSize = 30;
-const mutationValuePreviewSize = 30;
 const traceRowHeight = 46;
 const traceRowOverscan = 6;
 const emptyTraceSelection: {
@@ -183,6 +204,61 @@ const writeStoredSkipCached = (skipCached: boolean): void => {
   }
 };
 
+const notInMemKey = "hyperdb-devtools-not-in-mem";
+
+const readStoredNotInMem = (): boolean => {
+  try {
+    if (typeof globalThis.localStorage === "undefined") return false;
+    return globalThis.localStorage.getItem(notInMemKey) === "true";
+  } catch {
+    return false;
+  }
+};
+
+const writeStoredNotInMem = (notInMem: boolean): void => {
+  try {
+    if (typeof globalThis.localStorage === "undefined") return;
+    globalThis.localStorage.setItem(notInMemKey, String(notInMem));
+  } catch {
+    // Ignore unavailable or blocked localStorage writes.
+  }
+};
+
+// DB ids change on every load, so a choice is stored as the DB's label and its
+// position among DBs sharing that label.
+type StoredDBChoice = { label: string; ordinal: number };
+
+const selectedDBKey = "hyperdb-devtools-selected-db";
+
+const readStoredDBChoice = (): StoredDBChoice | undefined => {
+  try {
+    if (typeof globalThis.localStorage === "undefined") return undefined;
+    const value: unknown = JSON.parse(
+      globalThis.localStorage.getItem(selectedDBKey) ?? "null",
+    );
+    if (
+      typeof value === "object" &&
+      value !== null &&
+      typeof (value as StoredDBChoice).label === "string" &&
+      typeof (value as StoredDBChoice).ordinal === "number"
+    ) {
+      return value as StoredDBChoice;
+    }
+  } catch {
+    // Ignore unavailable storage and malformed values.
+  }
+  return undefined;
+};
+
+const writeStoredDBChoice = (choice: StoredDBChoice | undefined): void => {
+  try {
+    if (typeof globalThis.localStorage === "undefined" || !choice) return;
+    globalThis.localStorage.setItem(selectedDBKey, JSON.stringify(choice));
+  } catch {
+    // Ignore unavailable or blocked localStorage writes.
+  }
+};
+
 type TraceKindFilter = "all" | "selector" | "action";
 
 const kindFilterKey = "hyperdb-devtools-kind-filter";
@@ -277,6 +353,28 @@ type TraceDBOption = {
   label: string;
   traceCount: number;
 };
+
+const dbChoiceOf = (
+  options: TraceDBOption[],
+  id: string,
+): StoredDBChoice | undefined => {
+  const option = options.find((item) => item.id === id);
+  if (!option) return undefined;
+  return {
+    label: option.label,
+    ordinal: options
+      .filter((item) => item.label === option.label)
+      .findIndex((item) => item.id === id),
+  };
+};
+
+const dbIdOfChoice = (
+  options: TraceDBOption[],
+  choice: StoredDBChoice | undefined,
+): string | undefined =>
+  choice
+    ? options.filter((item) => item.label === choice.label)[choice.ordinal]?.id
+    : undefined;
 
 const traceDBId = (trace: TraceSummary): string => trace.dbId ?? unassignedDBId;
 
@@ -1236,6 +1334,27 @@ const TraceListInMemBadge = styled("span")`
   line-height: 1;
 `;
 
+const TraceListAwaitedBadge = styled("span")`
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--hdb-warn);
+  color: var(--hdb-warn);
+  background: color-mix(in srgb, var(--hdb-warn) 10%, transparent);
+  font:
+    600 10px ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Monaco,
+    Consolas,
+    monospace;
+  font-size: 9px;
+  line-height: 1;
+`;
+
 const RowMeta = styled("div")`
   display: flex;
   align-items: center;
@@ -1754,82 +1873,11 @@ const formatTime = (time: number): string =>
 
 const renderSerialized = (value: unknown) => safeSerialize(value).text;
 
-const conditionOperators = [
-  ["eq", "="],
-  ["gt", ">"],
-  ["gte", ">="],
-  ["lt", "<"],
-  ["lte", "<="],
-] as const;
-
-const identifierPattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-const formatIdentifier = (identifier: string): string =>
-  identifierPattern.test(identifier)
-    ? identifier
-    : `"${identifier.replace(/"/g, '""')}"`;
-
-const formatLiteral = (value: unknown): string => {
-  if (typeof value === "string") return `'${value.replace(/'/g, "''")}'`;
-  if (typeof value === "number")
-    return Number.isFinite(value) ? String(value) : "NULL";
-  if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
-  if (value === null) return "NULL";
-  return `'${safeSerialize(value).text.replace(/'/g, "''")}'`;
-};
-
-const formatWhereClause = (
-  clause: SelectCommandEvent["where"][number],
-): string => {
-  const conditions = conditionOperators.flatMap(([key, operator]) =>
-    clause[key].map(
-      ({ col, val }) =>
-        `${formatIdentifier(col)} ${operator} ${formatLiteral(val)}`,
-    ),
-  );
-
-  return conditions.join(" AND ");
-};
-
-export const formatSelectQuery = (event: SelectCommandEvent): string => {
-  const whereGroups = event.where.map(formatWhereClause).filter(Boolean);
-  const lines = [
-    `SELECT ${formatIdentifier(event.index)}`,
-    `FROM ${formatIdentifier(event.tableName)}`,
-  ];
-
-  if (whereGroups.length === 1) {
-    lines.push(`WHERE ${whereGroups[0]}`);
-  } else if (whereGroups.length > 1) {
-    lines.push(
-      `WHERE ${whereGroups.map((group) => `(${group})`).join(" OR ")}`,
-    );
-  }
-
-  if (event.order !== undefined) {
-    lines.push(
-      `ORDER BY ${formatIdentifier(event.index)} ${event.order.toUpperCase()}`,
-    );
-  }
-
-  if (event.limit !== undefined) {
-    lines.push(`LIMIT ${event.limit}`);
-  }
-
-  return `${lines.join("\n")};`;
-};
-
 const formatRecordCount = (event: SelectCommandEvent): string => {
   if (event.status === "running") return "…";
   if (event.status === "error") return "error";
   return String(event.resultCount ?? 0);
 };
-
-export const getTraceQueriedRowCount = (trace: RootTrace): number =>
-  trace.commandEvents.reduce(
-    (total, event) => total + (event.resultCount ?? 0),
-    0,
-  );
 
 export const formatTraceQueriedRowCount = (trace: RootTrace): string => {
   const queriedRowCount = getTraceQueriedRowCount(trace);
@@ -1850,121 +1898,11 @@ const formatTraceQueriedRows = (trace: RootTrace): string => {
   return `${formatTraceQueriedRowCount(trace)} ${unit}`;
 };
 
-const countActionFrames = (frame: TraceFrame): number =>
-  (frame.kind === "action" ? 1 : 0) +
-  frame.children.reduce((total, child) => total + countActionFrames(child), 0);
-
-export const getTraceActionCount = (trace: RootTrace): number =>
-  trace.frames.reduce((total, frame) => total + countActionFrames(frame), 0);
-
 const formatActionCount = (count: number): string =>
   `${count} ${count === 1 ? "action" : "actions"}`;
 
 export const isFullyCachedTrace = (trace: RootTrace): boolean =>
   trace.frames[0]?.cached === true;
-
-type CallTreeOperation =
-  | {
-      kind: "frame";
-      id: string;
-      startedAt: number;
-      order: number;
-      frame: TraceFrame;
-    }
-  | {
-      kind: "select";
-      id: string;
-      startedAt: number;
-      order: number;
-      event: SelectCommandEvent;
-    }
-  | {
-      kind: "mutation";
-      id: string;
-      startedAt: number;
-      order: number;
-      event: MutationEvent;
-    };
-
-type CallTreeOperationLookup = {
-  selectsByFrameId: Map<string, SelectCommandEvent[]>;
-  mutationsByFrameId: Map<string, MutationEvent[]>;
-};
-
-const idOrder = (id: string): number => {
-  const match = /-(\d+)$/.exec(id);
-  return match ? Number(match[1]) : 0;
-};
-
-const groupCallTreeEvents = (trace: RootTrace): CallTreeOperationLookup => {
-  const selectsByFrameId = new Map<string, SelectCommandEvent[]>();
-  const mutationsByFrameId = new Map<string, MutationEvent[]>();
-
-  for (const event of trace.commandEvents) {
-    const events = selectsByFrameId.get(event.frameId);
-    if (events) events.push(event);
-    else selectsByFrameId.set(event.frameId, [event]);
-  }
-
-  for (const event of trace.mutationEvents) {
-    const events = mutationsByFrameId.get(event.frameId);
-    if (events) events.push(event);
-    else mutationsByFrameId.set(event.frameId, [event]);
-  }
-
-  return { selectsByFrameId, mutationsByFrameId };
-};
-
-const getCallTreeOperationsFromLookup = (
-  frame: TraceFrame,
-  lookup: CallTreeOperationLookup,
-): CallTreeOperation[] =>
-  [
-    ...(lookup.selectsByFrameId.get(frame.id) ?? []).map((event) => ({
-      kind: "select" as const,
-      id: event.id,
-      startedAt: event.startedAt,
-      order: idOrder(event.id),
-      event,
-    })),
-    ...(lookup.mutationsByFrameId.get(frame.id) ?? []).map((event) => ({
-      kind: "mutation" as const,
-      id: event.id,
-      startedAt: event.startedAt,
-      order: idOrder(event.id),
-      event,
-    })),
-    ...frame.children.map((child) => ({
-      kind: "frame" as const,
-      id: child.id,
-      startedAt: child.startedAt,
-      order: idOrder(child.id),
-      frame: child,
-    })),
-  ].sort(
-    (left, right) =>
-      left.startedAt - right.startedAt || left.order - right.order,
-  );
-
-export const getCallTreeOperations = (
-  frame: TraceFrame,
-  trace: RootTrace,
-): CallTreeOperation[] =>
-  getCallTreeOperationsFromLookup(frame, groupCallTreeEvents(trace));
-
-export const formatCallTreeOperation = (
-  operation: CallTreeOperation,
-): string => {
-  if (operation.kind === "frame") {
-    return `@${operation.frame.name}`;
-  }
-
-  if (operation.kind === "select") {
-    return `select ${operation.event.tableName}.${operation.event.index}`;
-  }
-
-  return `${operation.event.kind} ${operation.event.tableName}`;
-};
 
 const callTreeOperationDuration = (operation: CallTreeOperation): string => {
   const durationMs =
@@ -1978,14 +1916,6 @@ const callTreeOperationDuration = (operation: CallTreeOperation): string => {
     : `${durationMs.toFixed(1)}ms`;
 };
 
-const mutationRecordCount = (event: MutationEvent): number | undefined => {
-  if (event.rows !== undefined) return event.rows.length;
-  if (event.newValue !== undefined) return event.newValue.length;
-  if (event.ids !== undefined) return event.ids.length;
-  if (event.oldValue !== undefined) return event.oldValue.length;
-  return undefined;
-};
-
 const mutationKindVerb = (kind: MutationEventKind): string => {
   if (kind === "insert") return "inserted";
   if (kind === "delete") return "deleted";
@@ -1997,12 +1927,6 @@ const formatMutationSummary = (event: MutationEvent): string => {
   return `${count} ${count === 1 ? "row" : "rows"} ${mutationKindVerb(event.kind)}`;
 };
 
-export const getTraceMutatedRowCount = (trace: RootTrace): number =>
-  trace.mutationEvents.reduce(
-    (total, event) => total + (mutationRecordCount(event) ?? 0),
-    0,
-  );
-
 const callTreeOperationRecordCount = (
   operation: CallTreeOperation,
 ): number | undefined => {
@@ -2013,118 +1937,6 @@ const callTreeOperationRecordCount = (
 
 const formatRowCount = (count: number): string =>
   `${count} ${count === 1 ? "row" : "rows"}`;
-
-type MutationValuePreview = {
-  shown: number;
-  total: number;
-  omitted: number;
-};
-
-type MutationUpdate = { old: unknown; new: unknown };
-
-export type MutationDisplaySection =
-  | {
-      variant: "rows";
-      label: string;
-      total: number;
-      rows: unknown[];
-      preview?: MutationValuePreview;
-    }
-  | {
-      variant: "updates";
-      label: string;
-      total: number;
-      updates: MutationUpdate[];
-      preview?: MutationValuePreview;
-    };
-
-const truncateRows = <Value,>(
-  value: Value[],
-): { rows: Value[]; preview?: MutationValuePreview } => {
-  if (value.length <= mutationValuePreviewSize) return { rows: value };
-
-  return {
-    rows: value.slice(0, mutationValuePreviewSize),
-    preview: {
-      shown: mutationValuePreviewSize,
-      total: value.length,
-      omitted: value.length - mutationValuePreviewSize,
-    },
-  };
-};
-
-const rowId = (row: unknown): string | undefined =>
-  typeof row === "object" &&
-  row !== null &&
-  typeof (row as { id?: unknown }).id === "string"
-    ? (row as { id: string }).id
-    : undefined;
-
-const rowsSection = (
-  label: string,
-  value: unknown[],
-): MutationDisplaySection => {
-  const { rows, preview } = truncateRows(value);
-  return { variant: "rows", label, total: value.length, rows, preview };
-};
-
-// Turns a raw mutation event into the few sections worth reading: what was
-// inserted, what was deleted, and — for updates — old vs. new values. Avoids
-// the raw event dump where `rows`/`newValue` share a reference and serialize
-// as `[Circular]`.
-export const getMutationDisplay = (
-  event: MutationEvent,
-): MutationDisplaySection[] => {
-  if (event.kind === "delete") {
-    return [rowsSection("Deleted", event.oldValue ?? event.ids ?? [])];
-  }
-
-  if (event.kind === "insert") {
-    return [rowsSection("Inserted", event.newValue ?? event.rows ?? [])];
-  }
-
-  // upsert
-  const newRows = event.newValue ?? event.rows ?? [];
-
-  // While the event is still running we don't have prior values yet.
-  if (event.oldValue === undefined) {
-    return [rowsSection("Upserted", newRows)];
-  }
-
-  const oldById = new Map<string, unknown>();
-  for (const old of event.oldValue) {
-    const id = rowId(old);
-    if (id !== undefined) oldById.set(id, old);
-  }
-
-  const updates: MutationUpdate[] = [];
-  const inserts: unknown[] = [];
-  for (const next of newRows) {
-    const id = rowId(next);
-    const prev = id !== undefined ? oldById.get(id) : undefined;
-    if (prev !== undefined) updates.push({ old: prev, new: next });
-    else inserts.push(next);
-  }
-
-  const sections: MutationDisplaySection[] = [];
-  if (updates.length > 0) {
-    const { rows, preview } = truncateRows(updates);
-    sections.push({
-      variant: "updates",
-      label: "Updated",
-      total: updates.length,
-      updates: rows,
-      preview,
-    });
-  }
-  if (inserts.length > 0) {
-    sections.push(rowsSection("Inserted", inserts));
-  }
-  if (sections.length === 0) {
-    sections.push(rowsSection("Upserted", newRows));
-  }
-  return sections;
-};
 
 export const getCallTreeOperationBadges = (
   operation: CallTreeOperation,
@@ -2163,6 +1975,7 @@ type TraceRowViewProps = {
   status: TraceStatus;
   cached: boolean;
   inMem: boolean;
+  sync: boolean;
   selectCount: number;
   queriedRowCount: number;
   hasPendingSelect: boolean;
@@ -2181,6 +1994,7 @@ const TraceRowView = React.memo(
     status,
     cached,
     inMem,
+    sync,
     selectCount,
     queriedRowCount,
     hasPendingSelect,
@@ -2216,6 +2030,11 @@ const TraceRowView = React.memo(
               <TraceListCachedBadge>cached</TraceListCachedBadge>
             ) : null}
             {inMem ? <TraceListInMemBadge>in-mem</TraceListInMemBadge> : null}
+            {!sync && status !== "running" ? (
+              <TraceListAwaitedBadge title="Waited on storage, a lock, or an async commit">
+                awaited
+              </TraceListAwaitedBadge>
+            ) : null}
           </RowTitle>
           <RowMeta>
             <span>
@@ -2352,6 +2171,7 @@ const TraceRowsView = React.memo(
                   status={trace.status}
                   cached={trace.cached}
                   inMem={trace.inMem}
+                  sync={trace.sync}
                   selectCount={trace.selectCount}
                   queriedRowCount={trace.queriedRowCount}
                   hasPendingSelect={trace.hasPendingSelect}
@@ -2374,6 +2194,7 @@ const TraceRowsView = React.memo(
               status={trace.status}
               cached={trace.cached}
               inMem={trace.inMem}
+              sync={trace.sync}
               selectCount={trace.selectCount}
               queriedRowCount={trace.queriedRowCount}
               hasPendingSelect={trace.hasPendingSelect}
@@ -2437,6 +2258,11 @@ const SelectEventData = React.memo(
 );
 SelectEventData.displayName = "SelectEventData";
 
+const formatTraceAwait = (awaited: RootTrace["awaited"]): string =>
+  awaited
+    ? [awaited.op, awaited.tableName, awaited.index].filter(Boolean).join(" ")
+    : "no";
+
 const TraceOverview = React.memo(({ trace }: { trace: RootTrace }) => (
   <>
     <Grid>
@@ -2459,6 +2285,10 @@ const TraceOverview = React.memo(({ trace }: { trace: RootTrace }) => (
       <Stat>
         <span>Rows mutated</span>
         <strong>{formatRowCount(getTraceMutatedRowCount(trace))}</strong>
+      </Stat>
+      <Stat>
+        <span>Awaited</span>
+        <strong>{formatTraceAwait(trace.awaited)}</strong>
       </Stat>
     </Grid>
     <SectionLabel>Arguments</SectionLabel>
@@ -2772,6 +2602,9 @@ const DevtoolsPanelInner = ({
   const [listWidth, setListWidth] = useState(readStoredListWidth);
   const [panelHeight, setPanelHeight] = useState(readStoredPanelHeight);
   const [skipCached, setSkipCached] = useState(readStoredSkipCached);
+  const [notInMem, setNotInMem] = useState(readStoredNotInMem);
+  // A DB chosen before a reload; applied once a DB with its label registers.
+  const [pendingDBChoice, setPendingDBChoice] = useState(readStoredDBChoice);
   const [kindFilter, setKindFilter] =
     useState<TraceKindFilter>(readStoredKindFilter);
   const [sortField, setSortField] =
@@ -2917,20 +2750,23 @@ const DevtoolsPanelInner = ({
   const fallbackDBId =
     dbOptions.find((option) => option.id === currentDBInfo?.id)?.id ??
     dbOptions[0]?.id;
+  const restoredDBId = dbIdOfChoice(dbOptions, pendingDBChoice);
   const activeDBId =
-    hasMultipleDBs && selectedDBId
+    restoredDBId ??
+    (hasMultipleDBs && selectedDBId
       ? dbOptions.some((option) => option.id === selectedDBId)
         ? selectedDBId
         : fallbackDBId
       : hasMultipleDBs
         ? fallbackDBId
-        : undefined;
+        : undefined);
   const { visibleTraces, selectedTrace } = useSyncSelector({
     selector: traceStoreTraceSelection,
     args: {
       maxTraces,
       kind: kindFilter,
       skipCached,
+      notInMem,
       sortField,
       sortDir,
       autoSelectFirst: !isNarrow,
@@ -2961,11 +2797,16 @@ const DevtoolsPanelInner = ({
   }, [latestKnownDBOptions, registeredDBOptions]);
 
   useEffect(() => {
+    if (restoredDBId) {
+      setSelectedDBId(restoredDBId);
+      setPendingDBChoice(undefined);
+      return;
+    }
     if (!hasMultipleDBs) return;
     if (activeDBId && activeDBId !== selectedDBId) {
       setSelectedDBId(activeDBId);
     }
-  }, [activeDBId, hasMultipleDBs, selectedDBId]);
+  }, [activeDBId, hasMultipleDBs, restoredDBId, selectedDBId]);
 
   useEffect(() => {
     if (!selectedTraceId) return;
@@ -2990,6 +2831,12 @@ const DevtoolsPanelInner = ({
   const toggleSkipCached = useCallback((next: boolean) => {
     setSkipCached(next);
     writeStoredSkipCached(next);
+  }, []);
+
+  const toggleNotInMem = useCallback((next: boolean) => {
+    setNotInMem(next);
+    writeStoredNotInMem(next);
+    setSelectedTraceId(undefined);
   }, []);
 
   const selectKindFilter = useCallback((next: TraceKindFilter) => {
@@ -3075,7 +2922,10 @@ const DevtoolsPanelInner = ({
                 aria-label="HyperDB database"
                 value={activeDBId}
                 onChange={(event) => {
-                  setSelectedDBId(event.currentTarget.value);
+                  const id = event.currentTarget.value;
+                  setSelectedDBId(id);
+                  setPendingDBChoice(undefined);
+                  writeStoredDBChoice(dbChoiceOf(dbOptions, id));
                   setSelectedTraceId(undefined);
                 }}
               >
@@ -3106,6 +2956,16 @@ const DevtoolsPanelInner = ({
                       }
                     />
                     Skip cached selectors
+                  </OptionLabel>
+                  <OptionLabel title="Traces that awaited or read storage">
+                    <input
+                      type="checkbox"
+                      checked={notInMem}
+                      onChange={(event) =>
+                        toggleNotInMem(event.currentTarget.checked)
+                      }
+                    />
+                    Only not in-mem
                   </OptionLabel>
                 </OptionsPopup>
               ) : null}

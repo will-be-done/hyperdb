@@ -462,6 +462,70 @@ describe("HyperDBDevtools", () => {
     execSync(openDB.close());
   });
 
+  it("shows only traces that awaited or read storage with Only not in-mem", () => {
+    activateTraceStore();
+    const db = createDB();
+    const awaited = startRootTrace(
+      createTraceFrameMeta("action", "awaitedAction", undefined),
+      hyperDBTraceStore,
+      db,
+    )!;
+    awaited.trace.awaited = { op: "select", tableName: "tasks" };
+    endTraceSuccess(awaited);
+    endTraceSuccess(
+      startRootTrace(
+        createTraceFrameMeta("action", "instantAction", undefined),
+        hyperDBTraceStore,
+        db,
+      )!,
+    );
+    hyperDBTraceStore.flushTraceCommits();
+    deactivateActivatedTraceStore();
+    localStorage.setItem("hyperdb-devtools-not-in-mem", "true");
+    restoreGlobalFns.push(() =>
+      localStorage.removeItem("hyperdb-devtools-not-in-mem"),
+    );
+
+    const html = renderToString(<HyperDBDevtoolsPanel db={db} />);
+
+    expect(html).toContain("awaitedAction");
+    expect(html).toContain("awaited");
+    expect(html).not.toContain("instantAction");
+  });
+
+  it("restores the chosen database once it registers after a reload", async () => {
+    localStorage.setItem(
+      "hyperdb-devtools-selected-db",
+      JSON.stringify({ label: "Twin", ordinal: 1 }),
+    );
+    restoreGlobalFns.push(() =>
+      localStorage.removeItem("hyperdb-devtools-selected-db"),
+    );
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<HyperDBDevtoolsPanel />);
+    });
+
+    let secondTwin: SubscribableDB | undefined;
+    await act(async () => {
+      createDB("Other");
+      createDB("Twin");
+      secondTwin = createDB("Twin");
+      await Promise.resolve();
+    });
+
+    const select = host.querySelector("select")!;
+    expect(select.value).toBe(secondTwin!.getId());
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
   it("keeps an explicit db prop as the active database when others are discovered", () => {
     activateTraceStore();
     const explicitDB = createDB("Explicit DB");

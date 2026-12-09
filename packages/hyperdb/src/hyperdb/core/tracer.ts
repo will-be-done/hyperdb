@@ -15,6 +15,18 @@ export type MutationEventKind = "insert" | "upsert" | "delete";
 export type TraceStartOn = "devtoolOpen" | "load";
 export type SelectScanSource = "in-mem" | "persist";
 
+/**
+ * What a traced command first waited on. `select`, `insert`, `upsert`, and
+ * `delete` name the table whose storage access suspended the command. `begin`
+ * is a wait to start the transaction (another transaction's lock, or the
+ * driver), `commit` a commit that awaited storage.
+ */
+export type TraceAwait = {
+  op: "begin" | "select" | "insert" | "upsert" | "delete" | "commit" | "other";
+  tableName?: string;
+  index?: string;
+};
+
 export type TraceOptions = {
   enabled: boolean;
   startOn: TraceStartOn;
@@ -109,6 +121,8 @@ export type RootTrace = {
   frames: TraceFrame[];
   commandEvents: SelectCommandEvent[];
   mutationEvents: MutationEvent[];
+  /** Set when the command awaited a promise; absent means it ran sync. */
+  awaited?: TraceAwait;
 };
 
 export type TraceContext = {
@@ -427,3 +441,11 @@ export const withCurrentSelectEventTrait = <
 };
 
 export type SerializableTraceValue = string | number | boolean | null | Value;
+
+/** Keeps the first await: later ones usually wait behind it. */
+export const recordTraceAwait = (
+  context: TraceContext,
+  cause: TraceAwait,
+): void => {
+  context.trace.awaited ??= cause;
+};
