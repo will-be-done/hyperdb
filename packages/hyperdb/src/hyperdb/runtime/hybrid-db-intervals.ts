@@ -38,10 +38,14 @@ export type IntervalTarget = {
 
 export class HybridIntervalCache extends Map<string, NormalizedInterval[]> {
   exactKeys = new Map<string, Set<string>>();
+  // Every stored ID of a table, keyed like `exactKeys`. An ID outside the set
+  // has no stored row, so looking it up needs no primary read.
+  knownIds = new Map<string, Set<string>>();
 
   override clear(): void {
     super.clear();
     this.exactKeys.clear();
+    this.knownIds.clear();
   }
 }
 
@@ -476,6 +480,72 @@ export const mergeExactUniqhashCoverage = (
   exactKeys.add(exactValueKey(value));
 };
 
+export const setKnownIds = (
+  cachedIntervals: HybridIntervalCache,
+  table: TableDefinition,
+  ids: readonly string[],
+) => {
+  cachedIntervals.knownIds.set(
+    cacheKey(table, table.idIndexName),
+    new Set(ids.map(exactValueKey)),
+  );
+};
+
+export const markIdsCached = (
+  cachedIntervals: HybridIntervalCache,
+  table: TableDefinition,
+  ids: readonly string[],
+) => {
+  for (const id of ids) {
+    mergeExactUniqhashCoverage(
+      cachedIntervals,
+      cacheKey(table, table.idIndexName),
+      id,
+    );
+  }
+};
+
+/** Drops coverage of the rows' unique values, which may now belong to rows
+ * not in the cache. Their IDs stay covered: an ID never moves to another row. */
+export const forgetExactUniqhashCoverageForRows = (
+  cachedIntervals: HybridIntervalCache,
+  table: TableDefinition,
+  rows: Row[],
+) => {
+  if (rows.length === 0) return;
+  for (const [indexName, indexConfig] of Object.entries(table.indexes)) {
+    if (
+      indexName === table.idIndexName ||
+      indexConfig.type !== "uniqhash" ||
+      indexConfig.cols.length !== 1
+    ) {
+      continue;
+    }
+    const key = cacheKey(table, indexName);
+    const exactKeys = cachedIntervals.exactKeys.get(key);
+    const col = String(indexConfig.cols[0]);
+    const points: NormalizedInterval[] = [];
+    for (const row of rows) {
+      const value = rowToIndexValue(row, col);
+      if (value === undefined) continue;
+      exactKeys?.delete(exactValueKey(value));
+      points.push({
+        lower: [value],
+        lowerInclusive: true,
+        upper: [value],
+        upperInclusive: true,
+      });
+    }
+    const covered = cachedIntervals.get(key);
+    if (covered && points.length > 0) {
+      cachedIntervals.set(
+        key,
+        subtractIntervals(covered, mergeIntervals(points)),
+      );
+    }
+  }
+};
+
 export const mergeExactUniqhashCoverageForRows = (
   cachedIntervals: HybridIntervalCache,
   table: TableDefinition,
@@ -586,7 +656,11 @@ export function* hybridIntervalScan<TTable extends TableDefinition>(
     const isCovered = [
       cachedIntervals,
       ...(options.additionalCachedIntervals ?? []),
-    ].some((intervals) => intervals.exactKeys.get(target.key)?.has(exact.key));
+    ].some((intervals) => {
+      if (intervals.exactKeys.get(target.key)?.has(exact.key)) return true;
+      const knownIds = intervals.knownIds.get(target.key);
+      return knownIds !== undefined && !knownIds.has(exact.key);
+    });
 
     return isCovered ? [exact.interval] : [];
   });

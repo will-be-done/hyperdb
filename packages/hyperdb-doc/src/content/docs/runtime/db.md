@@ -308,6 +308,38 @@ ends, and a selector that reads one is not primed into the cache by
 The trade-off is that every read of an uncached table costs a primary-store
 query, so keep those reads bounded.
 
+### Known IDs and refreshing rows
+
+A table loaded on demand still answers ID lookups from memory once its stored
+IDs are known. `preloadIds` reads only the IDs, not the rows; afterwards a
+`byId` lookup of an ID outside that set returns nothing without a
+primary-store query, and a lookup of a known ID loads that row once:
+
+```ts
+await execAsync(db.preloadIds([changesTable]));
+```
+
+The set reflects the primary store when it was read. Rows another writer adds
+later are not in it until something loads them.
+
+When another writer sharing the primary store, such as another browser tab,
+changes rows this runtime has cached, `refresh` rereads them by ID and replaces
+the cached copies. It reads every listed table in one readonly transaction
+where the driver supports one (IndexedDB does, SQLite does not), so rows of
+different tables come from the same snapshot. Without one, a write between
+the reads can return rows from different states. Rows whose own writes are still persisting keep their cached value.
+On a `SubscribableDB` it notifies subscribers of what changed and returns the
+operations; hooks do not run, because the writer of the stored rows ran them:
+
+```ts
+const ops = await execAsync(
+  db.refresh([
+    { table: tasksTable, ids: [taskId] },
+    { table: changesTable, ids: [`tasks:${taskId}`] },
+  ]),
+);
+```
+
 ## `PreloadedHybridDB`
 
 `PreloadedHybridDB` is the middle ground between range-cached `HybridDB` and a

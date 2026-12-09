@@ -212,3 +212,44 @@ export function cloneDeep<T>(value: T): T {
 
   return result as T;
 }
+
+const bytesOf = (value: ArrayBuffer | ArrayBufferView): Uint8Array =>
+  value instanceof ArrayBuffer
+    ? new Uint8Array(value)
+    : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+
+/** Structural equality of stored values: primitives, arrays, plain objects,
+ * and binary data. */
+export function isDeepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || typeof b !== "object" || !a || !b) return false;
+  const aBinary = a instanceof ArrayBuffer || ArrayBuffer.isView(a);
+  const bBinary = b instanceof ArrayBuffer || ArrayBuffer.isView(b);
+  if (aBinary || bBinary) {
+    if (!aBinary || !bBinary) return false;
+    // The codec stores an ArrayBuffer and each view type as distinct values.
+    if (
+      Object.prototype.toString.call(a) !== Object.prototype.toString.call(b)
+    ) {
+      return false;
+    }
+    const aBytes = bytesOf(a);
+    const bBytes = bytesOf(b);
+    return (
+      aBytes.length === bBytes.length &&
+      aBytes.every((byte, i) => byte === bBytes[i])
+    );
+  }
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  return aKeys.every(
+    (key) =>
+      Object.prototype.hasOwnProperty.call(b, key) &&
+      isDeepEqual(
+        (a as Record<string, unknown>)[key],
+        (b as Record<string, unknown>)[key],
+      ),
+  );
+}

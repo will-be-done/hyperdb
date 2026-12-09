@@ -417,6 +417,202 @@ describe("HybridDB", () => {
     expect(primaryScanSpy).not.toHaveBeenCalled();
   });
 
+  it("answers lookups of IDs outside the preloaded set without the primary", async () => {
+    const { db, hybrid, primary, primaryScanSpy } = await createDBs();
+    const subscribable = new SubscribableDB(hybrid);
+    const stored = createTask(1);
+    await new AsyncDB(primary).insert(tasksTable, [stored]);
+
+    await execAsync(subscribable.preloadIds([tasksTable]));
+    primaryScanSpy.mockClear();
+    const byId = (id: string) =>
+      db.intervalScan(tasksTable, "byId", [{ eq: [{ col: "id", val: id }] }]);
+
+    await expect(byId("missing")).resolves.toEqual([]);
+    expect(primaryScanSpy).not.toHaveBeenCalled();
+
+    await expect(byId(stored.id)).resolves.toEqual([stored]);
+    expect(primaryScanSpy).toHaveBeenCalledTimes(1);
+
+    const created = createTask(2);
+    await db.insert(tasksTable, [created]);
+    primaryScanSpy.mockClear();
+    await expect(byId(created.id)).resolves.toEqual([created]);
+    expect(primaryScanSpy).not.toHaveBeenCalled();
+  });
+
+  it("refreshes cached rows from the primary and notifies subscribers", async () => {
+    const { db, hybrid, primary, primaryScanSpy } = await createDBs();
+    const subscribable = new SubscribableDB(hybrid);
+    const [changed, removed, unchanged] = [
+      createTask(1),
+      createTask(2),
+      createTask(3),
+    ];
+    await new AsyncDB(primary).insert(tasksTable, [
+      changed,
+      removed,
+      unchanged,
+    ]);
+    await execAsync(
+      subscribable.preloadTables([{ table: tasksTable, scanIndex: "byIds" }]),
+    );
+
+    // Another writer changes the primary behind this runtime's cache.
+    const otherWriter = new AsyncDB(primary);
+    const changedStored = { ...changed, title: "Changed elsewhere" };
+    const added = createTask(4);
+    await otherWriter.upsert(tasksTable, [changedStored, added]);
+    await otherWriter.delete(tasksTable, [removed.id]);
+
+    const notified: string[][] = [];
+    subscribable.subscribe((ops) =>
+      notified.push(
+        ops.map(
+          (op) =>
+            `${op.type}:${op.type === "delete" ? op.oldValue.id : op.newValue.id}`,
+        ),
+      ),
+    );
+    primaryScanSpy.mockClear();
+    const ops = await execAsync(
+      subscribable.refresh([
+        {
+          table: tasksTable,
+          ids: [changed.id, removed.id, unchanged.id, added.id, "missing"],
+        },
+      ]),
+    );
+
+    expect(ops).toEqual([
+      {
+        type: "upsert",
+        table: tasksTable,
+        oldValue: changed,
+        newValue: changedStored,
+      },
+      { type: "delete", table: tasksTable, oldValue: removed },
+      { type: "insert", table: tasksTable, newValue: added },
+    ]);
+    expect(notified).toEqual([
+      [`upsert:${changed.id}`, `delete:${removed.id}`, `insert:${added.id}`],
+    ]);
+    expect(primaryScanSpy).toHaveBeenCalledTimes(1);
+
+    primaryScanSpy.mockClear();
+    await expect(
+      db.intervalScan(tasksTable, "byId", [
+        { eq: [{ col: "id", val: changed.id }] },
+        { eq: [{ col: "id", val: removed.id }] },
+        { eq: [{ col: "id", val: added.id }] },
+        { eq: [{ col: "id", val: "missing" }] },
+      ]),
+    ).resolves.toEqual([changedStored, added]);
+    expect(primaryScanSpy).not.toHaveBeenCalled();
+  });
+
+  it("refreshes a unique value that moved to another row", async () => {
+    const { db, hybrid, primary } = await createDBs();
+    const [first, second] = [createTask(1), createTask(2)];
+    await new AsyncDB(primary).insert(tasksTable, [first, second]);
+    await execAsync(
+      hybrid.preloadTables([{ table: tasksTable, scanIndex: "byIds" }]),
+    );
+
+    const otherWriter = new AsyncDB(primary);
+    await otherWriter.delete(tasksTable, [second.id]);
+    const firstStored = { ...first, slug: second.slug };
+    await otherWriter.upsert(tasksTable, [firstStored]);
+
+    const ops = await execAsync(
+      hybrid.refresh([
+        { table: tasksTable, ids: [first.id] },
+        { table: tasksTable, ids: [second.id, first.id] },
+      ]),
+    );
+
+    expect(ops).toEqual([
+      {
+        type: "upsert",
+        table: tasksTable,
+        oldValue: first,
+        newValue: firstStored,
+      },
+      { type: "delete", table: tasksTable, oldValue: second },
+    ]);
+    await expect(db.intervalScan(tasksTable, "byIds", [{}])).resolves.toEqual([
+      firstStored,
+    ]);
+  });
+
+  it("finds the new owner of a unique value a refreshed row gave up", async () => {
+    const { db, hybrid, primary, primaryScanSpy } = await createDBs();
+    const task = createTask(1);
+    await new AsyncDB(primary).insert(tasksTable, [task]);
+    const bySlug = (slug: string) =>
+      db.intervalScan(tasksTable, "bySlug", [
+        { eq: [{ col: "slug", val: slug }] },
+      ]);
+    await expect(bySlug(task.slug)).resolves.toEqual([task]);
+
+    const otherWriter = new AsyncDB(primary);
+    const moved = { ...task, slug: "moved" };
+    const owner = { ...createTask(2), slug: task.slug };
+    await otherWriter.upsert(tasksTable, [moved]);
+    await otherWriter.insert(tasksTable, [owner]);
+
+    await execAsync(hybrid.refresh([{ table: tasksTable, ids: [task.id] }]));
+
+    primaryScanSpy.mockClear();
+    await expect(bySlug(task.slug)).resolves.toEqual([owner]);
+    expect(primaryScanSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a write still persisting when its row is refreshed", async () => {
+    const { db, hybrid, primary } = await createDBs();
+    const subscribable = new SubscribableDB(hybrid);
+    const task = createTask(1);
+    await new AsyncDB(primary).insert(tasksTable, [task]);
+    await execAsync(
+      subscribable.preloadTables([{ table: tasksTable, scanIndex: "byIds" }]),
+    );
+    await new AsyncDB(primary).upsert(tasksTable, [
+      { ...task, title: "Other writer" },
+    ]);
+
+    const persistCommitStarted = deferred();
+    const resumePersistCommit = deferred();
+    const originalBeginTx = primary.beginTx.bind(primary);
+    vi.spyOn(primary, "beginTx").mockImplementation(function* (mode) {
+      const tx = yield* originalBeginTx(mode);
+      if (mode === "readwrite" || mode === undefined) {
+        const originalCommit = tx.commit.bind(tx);
+        vi.spyOn(tx, "commit").mockImplementation(function* () {
+          persistCommitStarted.resolve();
+          yield* unwrap(resumePersistCommit.promise);
+          return yield* originalCommit();
+        });
+      }
+      return tx;
+    });
+    const local = { ...task, title: "Local" };
+    const tx = await db.beginTx();
+    await tx.upsert(tasksTable, [local]);
+    await tx.commit();
+    await persistCommitStarted.promise;
+
+    await expect(
+      execAsync(subscribable.refresh([{ table: tasksTable, ids: [task.id] }])),
+    ).resolves.toEqual([]);
+    await expect(
+      db.intervalScan(tasksTable, "byId", [
+        { eq: [{ col: "id", val: task.id }] },
+      ]),
+    ).resolves.toEqual([local]);
+    resumePersistCommit.resolve();
+    await execAsync(hybrid.waitForPersistence());
+  });
+
   it("preloads in pages and runs queued work between them", async () => {
     const { db, hybrid, primary, primaryScanSpy } = await createDBs();
     const tasks = [1, 2, 3, 4, 5].map((value) => createTask(value));

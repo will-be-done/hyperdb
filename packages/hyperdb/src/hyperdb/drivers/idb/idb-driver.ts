@@ -1709,6 +1709,24 @@ export class IdbDriver implements DBDriver {
     );
   }
 
+  *scanIds(
+    tableName: string,
+    options: DBDriverOperationOptions = {},
+  ): Generator<DBCmd, string[]> {
+    this.getTableDefinition(tableName);
+    return yield* this.withTransaction(
+      "readonly",
+      [tableStoreName(tableName)],
+      async (tx) => {
+        const keys = await requestToPromise(
+          tx.objectStore(tableStoreName(tableName)).getAllKeys(),
+        );
+        return keys.map(String);
+      },
+      options,
+    );
+  }
+
   private async ensureSchema(
     tableDefinitions: TableDefinition<any>[],
   ): Promise<void> {

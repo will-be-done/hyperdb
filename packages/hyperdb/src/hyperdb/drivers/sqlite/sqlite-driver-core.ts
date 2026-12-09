@@ -519,6 +519,20 @@ export class SqliteDriverCore implements DBDriver {
     }
   }
 
+  *scanIds(tableName: string): Generator<DBCmd, string[]> {
+    yield* this.acquire();
+    try {
+      getTableDefinition(this.tableDefinitions, tableName);
+      const rows = yield* this.conn.query(`SELECT id FROM ${tableName}`, [], {
+        operation: "scan",
+        tableName,
+      });
+      return rows.map((row) => row[0] as string);
+    } finally {
+      this.lock.release();
+    }
+  }
+
   *loadTables(
     tableDefinitions: TableDefinition<any>[],
   ): Generator<DBCmd, void> {
