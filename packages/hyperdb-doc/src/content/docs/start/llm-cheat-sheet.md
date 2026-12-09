@@ -412,7 +412,10 @@ other driver operations and `AsyncSqlDriver` queues them. Readonly SQLite
 transactions reject writes with `READONLY_TRANSACTION`.
 
 Use a B-tree full-scan index such as `byIds` for `preloadTables`; the built-in
-`byId` index is a `uniqhash` index for exact id lookups. `SubscribableDB` adds
+`byId` index is a `uniqhash` index for exact id lookups. A preload holds the
+runtime's lock; add `pageSize: 500` to a spec to load it in pages with other
+reads and writes running in between (the scan index must end with `id`).
+`SubscribableDB` adds
 revisions, subscriptions, selector invalidation, and lifecycle hooks. Pure
 in-memory apps can skip `HybridDB` and use `new SubscribableDB(new DB(new
 BptreeInmemDriver()))`.

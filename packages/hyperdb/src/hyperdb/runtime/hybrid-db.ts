@@ -9,6 +9,7 @@ import type {
 import {
   type Row,
   type SelectOptions,
+  type Value,
   type Trait,
   type WhereClause,
 } from "../core/primitives";
@@ -291,6 +292,63 @@ function mergeExactUniqhashWriteCoverage(
   }
 }
 
+function preloadScanCols(spec: HybridPreloadTableSpecInput): string[] {
+  const { table } = spec;
+  const scanIndex = String(spec.scanIndex);
+  const scanIndexConfig = table.indexes[scanIndex];
+  if (!scanIndexConfig) {
+    throw new HyperDBError(
+      "INDEX_NOT_FOUND",
+      `Index not found: ${scanIndex} for table: ${table.tableName}`,
+    );
+  }
+  if (scanIndexConfig.type !== "btree") {
+    throw new Error(
+      `HybridDB preload scan index must be a btree index: ${scanIndex} for table: ${table.tableName}`,
+    );
+  }
+  if (spec.pageSize !== undefined && !(spec.pageSize >= 1)) {
+    throw new Error(
+      `HybridDB preload pageSize must be at least 1 for table: ${table.tableName}`,
+    );
+  }
+  return scanIndexConfig.cols.map(String);
+}
+
+function markPreloadCoverage(
+  cachedIntervals: HybridIntervalCache,
+  spec: HybridPreloadTableSpecInput,
+): void {
+  for (const indexName of spec.coverageIndexes ??
+    Object.keys(spec.table.indexes)) {
+    const target = intervalFromClauses(spec.table, String(indexName), [{}]);
+    mergeCoverage(cachedIntervals, target.key, target.intervals);
+  }
+}
+
+// Keys after `row` whose first `depth` columns equal its own. Going from the
+// deepest depth to 0 visits every later key in index order, one range each,
+// so a driver can apply a limit to every read.
+function clauseAfterKey(cols: string[], row: Row, depth: number): WhereClause {
+  return {
+    eq: cols.slice(0, depth).map((col) => ({ col, val: row[col] as Value })),
+    gt: [{ col: cols[depth]!, val: row[cols[depth]!] as Value }],
+  };
+}
+
+function pendingRowIds(
+  persistence: HybridPersistenceQueue,
+  table: TableDefinition,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const batch of persistence.pending) {
+    for (const write of batch.writes) {
+      if (write.table === table) ids.add(write.id);
+    }
+  }
+  return ids;
+}
+
 export class HybridDB implements HyperDB {
   primary: HyperDB;
   cache: HyperDB;
@@ -367,30 +425,22 @@ export class HybridDB implements HyperDB {
           `HybridDB cannot preload uncached table: ${spec.table.tableName}`,
         );
       }
+      preloadScanCols(spec);
+    }
+
+    if (specs.some((spec) => spec.pageSize !== undefined)) {
+      for (const spec of specs) yield* this.preloadTablePaged(spec);
+      return;
     }
 
     yield* this.waitForPendingPersistence();
     yield* withHybridLock(state, function* () {
       for (const spec of specs) {
         const table = spec.table;
-        const scanIndex = String(spec.scanIndex);
-        const scanIndexConfig = table.indexes[scanIndex];
-        if (!scanIndexConfig) {
-          throw new HyperDBError(
-            "INDEX_NOT_FOUND",
-            `Index not found: ${scanIndex} for table: ${table.tableName}`,
-          );
-        }
-        if (scanIndexConfig.type !== "btree") {
-          throw new Error(
-            `HybridDB preload scan index must be a btree index: ${scanIndex} for table: ${table.tableName}`,
-          );
-        }
-
         const rows = yield* withDriverTraceContextTrait(
           primary,
           traceContext,
-        ).intervalScan(table, scanIndex, [{}]);
+        ).intervalScan(table, String(spec.scanIndex), [{}]);
 
         if (rows.length > 0) {
           yield* withDriverTraceContextTrait(cache, traceContext).upsert(
@@ -399,13 +449,91 @@ export class HybridDB implements HyperDB {
           );
         }
 
-        for (const indexName of spec.coverageIndexes ??
-          Object.keys(table.indexes)) {
-          const target = intervalFromClauses(table, String(indexName), [{}]);
-          mergeCoverage(state.cachedIntervals, target.key, target.intervals);
-        }
+        markPreloadCoverage(state.cachedIntervals, spec);
       }
     });
+  }
+
+  private *preloadTablePaged(
+    spec: HybridPreloadTableSpecInput,
+  ): Generator<DBCmd, void> {
+    const { cache, primary, state } = this;
+    const traceContext = getDriverTraceContextForDB(this);
+    const { table } = spec;
+    const scanIndex = String(spec.scanIndex);
+    const scanCols = preloadScanCols(spec);
+    const pageSize = spec.pageSize ?? Infinity;
+    if (pageSize !== Infinity && scanCols[scanCols.length - 1] !== "id") {
+      throw new Error(
+        `HybridDB paged preload scan index must end with the id column: ${scanIndex} for table: ${table.tableName}`,
+      );
+    }
+
+    let after: Row | undefined;
+    for (;;) {
+      this.throwIfCrashed();
+      const done = yield* withHybridLock(state, function* () {
+        // The cache already holds the newest value of a row whose write has
+        // not reached the primary yet. Taken before the read: a write that
+        // finishes during it may or may not be in the rows read.
+        const pendingIds = pendingRowIds(state.persistence, table);
+        const reader = withDriverTraceContextTrait(primary, traceContext);
+        const limit = (read: number) =>
+          pageSize === Infinity ? undefined : { limit: pageSize - read };
+        let rows: Row[];
+        if (after) {
+          rows = [];
+          for (
+            let depth = scanCols.length - 1;
+            depth >= 0 && rows.length < pageSize;
+            depth--
+          ) {
+            rows.push(
+              ...((yield* reader.intervalScan(
+                table,
+                scanIndex,
+                [clauseAfterKey(scanCols, after, depth)],
+                limit(rows.length),
+              )) as Row[]),
+            );
+          }
+        } else {
+          rows = (yield* reader.intervalScan(
+            table,
+            scanIndex,
+            [{}],
+            limit(0),
+          )) as Row[];
+        }
+
+        const loaded =
+          pendingIds.size === 0
+            ? rows
+            : rows.filter((row) => !pendingIds.has(String(row.id)));
+        if (loaded.length > 0) {
+          yield* withDriverTraceContextTrait(cache, traceContext).upsert(
+            table,
+            loaded,
+          );
+          mergeExactUniqhashCoverageForRows(
+            state.cachedIntervals,
+            table,
+            loaded,
+          );
+        }
+
+        if (rows.length < pageSize) {
+          markPreloadCoverage(state.cachedIntervals, spec);
+          return true;
+        }
+        after = rows[rows.length - 1];
+        return false;
+      });
+      if (done) return;
+
+      // Let reads, writes and the UI that queued behind this page run.
+      yield* unwrap(new Promise<void>((resolve) => setTimeout(resolve, 0)));
+    }
   }
 
   *beginTx(mode: DBTransactionMode = "readwrite"): Generator<DBCmd, HyperDBTx> {

@@ -50,7 +50,8 @@ const tasksTable = defineTable("hybridTasks", {
   .index("byIds", ["id"])
   .index("byTitle", ["title"], { type: "hash" })
   .index("bySlug", ["slug"], { type: "uniqhash" })
-  .index("byProjectValue", ["projectId", "value"]);
+  .index("byProjectValue", ["projectId", "value"])
+  .index("byProjectId", ["projectId", "id"]);
 
 const createTask = (value: number, title = `Task ${value}`): Task => ({
   id: String(value).padStart(3, "0"),
@@ -414,6 +415,135 @@ describe("HybridDB", () => {
       ]),
     ).resolves.toEqual(tasks.slice(0, 2));
     expect(primaryScanSpy).not.toHaveBeenCalled();
+  });
+
+  it("preloads in pages and runs queued work between them", async () => {
+    const { db, hybrid, primary, primaryScanSpy } = await createDBs();
+    const tasks = [1, 2, 3, 4, 5].map((value) => createTask(value));
+    await new AsyncDB(primary).insert(tasksTable, tasks);
+
+    const firstPageStarted = deferred();
+    const resumeFirstPage = deferred();
+    const originalPrimaryScan = DB.prototype.intervalScan.bind(primary);
+    primaryScanSpy.mockImplementation(
+      function* (table, indexName, clauses, selectOptions) {
+        if (primaryScanSpy.mock.calls.length === 1) {
+          firstPageStarted.resolve();
+          yield* unwrap(resumeFirstPage.promise);
+        }
+        return yield* originalPrimaryScan(
+          table,
+          indexName,
+          clauses,
+          selectOptions,
+        );
+      },
+    );
+
+    let preloaded = false;
+    const preload = execAsync(
+      hybrid.preloadTables([
+        { table: tasksTable, scanIndex: "byIds", pageSize: 2 },
+      ]),
+    ).then(() => {
+      preloaded = true;
+    });
+    await firstPageStarted.promise;
+
+    const txPromise = db.beginTx();
+    resumeFirstPage.resolve();
+    const tx = await txPromise;
+    expect(preloaded).toBe(false);
+    await tx.rollback();
+    await preload;
+
+    expect(primaryScanSpy).toHaveBeenCalledTimes(3);
+    primaryScanSpy.mockClear();
+    await expect(
+      db.intervalScan(tasksTable, "byProjectValue", [
+        { eq: [{ col: "projectId", val: "b" }] },
+      ]),
+    ).resolves.toEqual(tasks.slice(3));
+    expect(primaryScanSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps writes still persisting when a page loads their rows", async () => {
+    const { db, hybrid, primary } = await createDBs();
+    const tasks = [1, 2, 3, 4].map((value) => createTask(value));
+    await db.insert(tasksTable, tasks);
+
+    const persistCommitStarted = deferred();
+    const resumePersistCommit = deferred();
+    const originalBeginTx = primary.beginTx.bind(primary);
+    vi.spyOn(primary, "beginTx").mockImplementation(function* (mode) {
+      const tx = yield* originalBeginTx(mode);
+      if (mode === "readwrite" || mode === undefined) {
+        const originalCommit = tx.commit.bind(tx);
+        vi.spyOn(tx, "commit").mockImplementation(function* () {
+          persistCommitStarted.resolve();
+          yield* unwrap(resumePersistCommit.promise);
+          return yield* originalCommit();
+        });
+      }
+      return tx;
+    });
+
+    const updated = { ...tasks[2]!, title: "updated" };
+    const tx = await db.beginTx();
+    await tx.upsert(tasksTable, [updated]);
+    await tx.delete(tasksTable, [tasks[3]!.id]);
+    await tx.commit();
+    await persistCommitStarted.promise;
+
+    await execAsync(
+      hybrid.preloadTables([
+        { table: tasksTable, scanIndex: "byIds", pageSize: 2 },
+      ]),
+    );
+
+    await expect(
+      db.intervalScan(tasksTable, "byProjectValue", [
+        { gte: [{ col: "projectId", val: "a" }] },
+      ]),
+    ).resolves.toEqual([tasks[0], tasks[1], updated]);
+    resumePersistCommit.resolve();
+  });
+
+  it("pages through a composite scan index", async () => {
+    const { db, hybrid, primary, primaryScanSpy } = await createDBs();
+    const tasks = [1, 2, 3, 4, 5].map((value) => createTask(value));
+    await new AsyncDB(primary).insert(tasksTable, tasks);
+
+    await execAsync(
+      hybrid.preloadTables([
+        { table: tasksTable, scanIndex: "byProjectId", pageSize: 2 },
+      ]),
+    );
+    // One range per read, so a driver can stop each read at the page size.
+    for (const [, , clauses, selectOptions] of primaryScanSpy.mock.calls) {
+      expect(clauses).toHaveLength(1);
+      expect(selectOptions?.limit).toBeLessThanOrEqual(2);
+    }
+
+    primaryScanSpy.mockClear();
+    await expect(db.intervalScan(tasksTable, "byIds", [{}])).resolves.toEqual(
+      tasks,
+    );
+    expect(primaryScanSpy).not.toHaveBeenCalled();
+  });
+
+  it("requires a paged preload scan index to end with id", async () => {
+    const { hybrid } = await createDBs();
+
+    await expect(
+      execAsync(
+        hybrid.preloadTables([
+          { table: tasksTable, scanIndex: "byValue", pageSize: 2 },
+        ]),
+      ),
+    ).rejects.toThrow(
+      "HybridDB paged preload scan index must end with the id column: byValue for table: hybridTasks",
+    );
   });
 
   it("requires a btree scan index for whole-table preloads", async () => {

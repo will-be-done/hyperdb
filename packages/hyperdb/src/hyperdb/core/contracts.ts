@@ -19,12 +19,19 @@ export type HybridPreloadTableSpec<
     keyof ExtractIndexes<TTable>,
     string | number
   >[];
+  /**
+   * Load the table in pages of this many rows, releasing the lock between
+   * pages so other reads and writes run during the preload. The scan index
+   * must end with the `id` column.
+   */
+  pageSize?: number;
 };
 
 export type HybridPreloadTableSpecInput = {
   table: TableDefinition;
   scanIndex: string | number;
   coverageIndexes?: readonly (string | number)[];
+  pageSize?: number;
 };
 
 export type ValidateHybridPreloadTableSpecs<
