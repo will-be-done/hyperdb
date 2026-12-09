@@ -210,6 +210,22 @@ cached, so later selectors over other indexes can read from memory.
 wrappers such as `SubscribableDB`; DBs that do not have a preload layer
 implement it as a no-op.
 
+A preload holds the runtime's lock, so other reads and writes wait until it
+finishes. To preload in the background while the app is in use, set `pageSize`
+on a spec:
+
+```ts
+await execAsync(
+  db.preloadTables([{ table: tasksTable, scanIndex: "byIds", pageSize: 500 }]),
+);
+```
+
+The table then loads that many rows at a time, and queued reads and writes run
+between pages. Rows already loaded serve exact `byId` and other `uniqhash`
+lookups from memory right away; range reads on the table's indexes go to the
+primary store until its last page is in. The scan index of a paged preload must
+end with the `id` column so every row has a distinct position.
+
 ### Write Path
 
 Writes outside a transaction go to both tiers in the same operation. Readwrite
