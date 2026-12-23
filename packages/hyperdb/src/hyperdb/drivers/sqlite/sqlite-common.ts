@@ -269,7 +269,7 @@ export function toSqliteSchemaMetadataReadError(
  */
 export function sqliteSchemaMetadataMatches(
   tableDefinitions: TableDefinition[],
-  rows: SqlValue[][],
+  rows: unknown[][],
 ): boolean {
   const schemaVersion = Number(rows[0]?.[3]);
   if (!Number.isInteger(schemaVersion)) return false;
@@ -360,8 +360,11 @@ export function buildRowInsertParams(
   ];
 }
 
-export function parseSqliteStoredRow(data: string): Row {
-  return decodeValueFromStorage(JSON.parse(data)) as Row;
+/** Takes the `data` column as text, or as JSON an adapter already parsed. */
+export function parseSqliteStoredRow(data: unknown): Row {
+  return decodeValueFromStorage(
+    typeof data === "string" ? JSON.parse(data) : data,
+  ) as Row;
 }
 
 function expandBoundTuple(

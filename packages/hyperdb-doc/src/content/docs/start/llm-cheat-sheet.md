@@ -55,7 +55,8 @@ and the call tree.
 - `@will-be-done/hyperdb/drivers/inmemory`: `BptreeInmemDriver`.
 - `@will-be-done/hyperdb/drivers/sqlite`: `SqlDriver`, `AsyncSqlDriver`, and
   SQLite adapter types. `AsyncSqlDriver` is compatible with Turso Database's
-  browser WASM build.
+  browser WASM build. An async adapter may return the stored row JSON columns
+  named in `values(params, { jsonColumns })` already parsed.
 - `@will-be-done/hyperdb/drivers/idb`: `openIndexedDBDriver`, `IdbDriver`, and
   IndexedDB driver options.
 - `@will-be-done/hyperdb-devtool/react`: separate package with

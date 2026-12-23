@@ -4,6 +4,7 @@ import { execAsync, execSync } from "../../core/executor";
 import { DB } from "../../runtime/db";
 import { v } from "../../schema/values";
 import {
+  SqlJsAsyncAdapter,
   createInspectableSqlAsyncDriver,
   createSqlJsAsyncDriver,
 } from "../../test-utils/sql-js-driver";
@@ -11,6 +12,7 @@ import { createTursoWasmDriver } from "../../test-utils/turso-wasm-driver";
 import {
   AsyncSqlDriver,
   formatAsyncSqlDriverDebugEvent,
+  type AsyncSQLiteDB,
 } from "./async-sql-driver";
 import { SQLITE_SCHEMA_METADATA_TABLE } from "./sqlite-common";
 
@@ -54,7 +56,66 @@ const suffixNamedIndexTable = defineTable("asyncSuffixNamedIndex", {
   .index("byTitle_sort_key", ["title"])
   .index("uniqueTitle", ["title"], { type: "uniqhash" });
 
+const jsonColumnsTableV1 = defineTable("asyncJsonColumns", {
+  id: v.string(),
+  title: v.string(),
+});
+
+const jsonColumnsTableV2 = defineTable("asyncJsonColumns", {
+  id: v.string(),
+  title: v.string(),
+}).index("byTitle", ["title"]);
+
 describe("db", async () => {
+  it("reads stored rows that the adapter returns already parsed", async () => {
+    const { sqldb } = await createInspectableSqlAsyncDriver();
+    const inner = new SqlJsAsyncAdapter(sqldb);
+    const hints: (readonly number[])[] = [];
+    const parsing: AsyncSQLiteDB = {
+      exec: (sql, params) => inner.exec(sql, params),
+      async prepare(sql) {
+        const statement = await inner.prepare(sql);
+        return {
+          async values(params, options) {
+            const json = options?.jsonColumns ?? [];
+            if (json.length > 0) hints.push(json);
+            const rows = await statement.values(params);
+            return rows.map((row) =>
+              row.map((value, i) =>
+                json.includes(i)
+                  ? (JSON.parse(String(value)) as unknown)
+                  : value,
+              ),
+            );
+          },
+          finalize: () => statement.finalize(),
+        };
+      },
+    };
+    const rows = [
+      { id: "b", title: "Second" },
+      { id: "a", title: "First" },
+    ];
+
+    const before = new DB(new AsyncSqlDriver(parsing));
+    await execAsync(before.loadTables([jsonColumnsTableV1]));
+    await execAsync(before.insert(jsonColumnsTableV1, rows));
+
+    // Adding an index backfills its sort keys from the stored rows.
+    const db = new DB(new AsyncSqlDriver(parsing));
+    await execAsync(db.loadTables([jsonColumnsTableV2]));
+    expect(hints).toContainEqual([1]);
+
+    hints.length = 0;
+    await expect(
+      execAsync(db.intervalScan(jsonColumnsTableV2, "byTitle", [{}])),
+    ).resolves.toEqual([rows[1], rows[0]]);
+    await expect(execAsync(db.scanAll(jsonColumnsTableV2))).resolves.toEqual(
+      expect.arrayContaining(rows),
+    );
+    expect(hints).toEqual([[0], [0]]);
+  });
+
   it("releases the transaction lock when BEGIN fails", async () => {
     const statements: string[] = [];
     let failNextBegin = true;

@@ -70,6 +70,11 @@ export type SqliteStatementInfo = {
   tableName?: string;
   indexName?: string;
   rowCount?: number;
+  /**
+   * Result columns that hold stored row JSON. An async adapter may return them
+   * already parsed (see AsyncSQLStatement.values).
+   */
+  jsonColumns?: readonly number[];
   /** Failures this accepts are expected and not reported as SQL errors. */
   expectedError?: (error: unknown) => boolean;
 };
@@ -85,7 +90,7 @@ export interface SqliteConnection {
     sql: string,
     params?: SqlValue[],
     info?: SqliteStatementInfo,
-  ): Generator<DBCmd, SqlValue[][]>;
+  ): Generator<DBCmd, unknown[][]>;
 }
 
 export interface SqliteLock {
@@ -249,12 +254,13 @@ function* scanRows(
   );
   const sql = buildSelectSQL(table, where, orderClause, selectOptions);
 
-  let rows: SqlValue[][];
+  let rows: unknown[][];
   try {
     rows = yield* conn.query(sql, params, {
       operation: "scan",
       tableName: table,
       indexName,
+      jsonColumns: [0],
     });
   } catch (error) {
     // Coded errors (such as ASYNC_IN_SYNC_EXECUTION) keep their identity.
@@ -263,7 +269,7 @@ function* scanRows(
       cause: error,
     });
   }
-  return rows.map((row) => parseSqliteStoredRow(row[0] as string));
+  return rows.map((row) => parseSqliteStoredRow(row[0]));
 }
 
 // When ROLLBACK fails, the connection may still be inside the transaction,
@@ -512,8 +518,9 @@ export class SqliteDriverCore implements DBDriver {
       const rows = yield* this.conn.query(`SELECT data FROM ${tableName}`, [], {
         operation: "scan",
         tableName,
+        jsonColumns: [0],
       });
-      return rows.map((row) => parseSqliteStoredRow(row[0] as string));
+      return rows.map((row) => parseSqliteStoredRow(row[0]));
     } finally {
       this.lock.release();
     }
@@ -895,6 +902,7 @@ export class SqliteDriverCore implements DBDriver {
             operation: "scan",
             tableName: tableDef.tableName,
             indexName: physicalIndex.name,
+            jsonColumns: [1],
           },
         );
         if (rows.length === 0) break;
@@ -902,7 +910,7 @@ export class SqliteDriverCore implements DBDriver {
         yield* upsertRows(
           this.conn,
           tableDef,
-          rows.map(([, data]) => parseSqliteStoredRow(String(data))),
+          rows.map(([, data]) => parseSqliteStoredRow(data)),
         );
         if (rows.length < CHUNK_SIZE) break;
         afterId = String(rows[rows.length - 1]![0]);

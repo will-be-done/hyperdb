@@ -96,13 +96,22 @@ import {
 interface AsyncSQLiteDB {
   exec(sql: string, params?: SqlValue[]): Promise<void>;
   prepare(sql: string): Promise<{
-    values(values: SqlValue[]): Promise<SqlValue[][]>;
+    values(
+      values: SqlValue[],
+      options?: { jsonColumns?: readonly number[] },
+    ): Promise<unknown[][]>;
     finalize(): void | Promise<void>;
   }>;
 }
 
 const driver = new AsyncSqlDriver(sqliteDb);
 ```
+
+`jsonColumns` lists the result columns that hold a stored row's JSON. Most
+adapters ignore it and return those columns as strings. An adapter that already
+decodes its rows from a serialized reply, such as one behind a native bridge or
+a worker, can embed those columns in its reply as raw JSON and return them
+parsed, so the JSON is not encoded twice.
 
 `AsyncSqlDriver` is quiet by default. For low-level SQL diagnostics, pass a
 `debug` callback:

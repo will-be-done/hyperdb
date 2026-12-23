@@ -88,7 +88,7 @@ export function createSqlJsDriverFromDatabase(
   };
 }
 
-class SqlJsAsyncAdapter implements AsyncSQLiteDB {
+export class SqlJsAsyncAdapter implements AsyncSQLiteDB {
   private sqldb: InspectableSqlDatabase;
   private execLog?: string[];
   private hooks: SqlJsDriverHooks;
