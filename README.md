@@ -202,7 +202,10 @@ export async function createAppDB() {
 ```
 
 `AsyncSqlDriver` is also exercised against Turso Database's browser WASM
-engine in the shared driver conformance suite.
+engine in the shared driver conformance suite. An adapter that decodes rows
+from a serialized reply, such as a native bridge or a worker, may return the
+stored row JSON columns named in `values(params, { jsonColumns })` already
+parsed, so the JSON is not encoded twice.
 
 If all index keys fit in memory but all entity rows do not, use
 `new SubscribableDB(new PreloadedHybridDB(primary))` instead. Its `loadTables`
