@@ -10,8 +10,20 @@ import {
   type SqliteStatementInfo,
 } from "./sqlite-driver-core";
 
+export type AsyncSQLValuesOptions = {
+  /**
+   * Result columns that hold JSON text. An adapter that decodes rows itself,
+   * such as one behind a native bridge, may return these columns already
+   * parsed instead of as strings, which saves encoding the JSON twice.
+   */
+  jsonColumns?: readonly number[];
+};
+
 export interface AsyncSQLStatement {
-  values(values: SqlValue[]): Promise<SqlValue[][]>;
+  values(
+    values: SqlValue[],
+    options?: AsyncSQLValuesOptions,
+  ): Promise<unknown[][]>;
   finalize(): void | Promise<void>;
 }
 export interface AsyncSQLiteDB {
@@ -122,13 +134,16 @@ class AsyncConnection implements SqliteConnection {
     sql: string,
     params: SqlValue[] = [],
     info: SqliteStatementInfo = { operation: "scan" },
-  ): Generator<DBCmd, SqlValue[][]> {
+  ): Generator<DBCmd, unknown[][]> {
     return unwrapCb(async () => {
-      let rows: SqlValue[][] = [];
+      let rows: unknown[][] = [];
       await this.observe(sql, params, info, async () => {
         const statement = await this.db.prepare(sql);
         try {
-          rows = await statement.values(params);
+          rows = await statement.values(
+            params,
+            info.jsonColumns ? { jsonColumns: info.jsonColumns } : undefined,
+          );
         } finally {
           await statement.finalize();
         }
