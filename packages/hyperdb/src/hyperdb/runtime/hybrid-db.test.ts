@@ -508,6 +508,28 @@ describe("HybridDB", () => {
     expect(primaryScanSpy).not.toHaveBeenCalled();
   });
 
+  it("reads a table once for the keys of several of its indexes", async () => {
+    const { db, hybrid, primary, primaryScanSpy } = await createDBs();
+    await new AsyncDB(primary).insert(tasksTable, [createTask(1)]);
+    const scanAllSpy = vi.spyOn(primary, "scanAll");
+
+    await execAsync(
+      hybrid.preloadIndexKeys([
+        { table: tasksTable, indexes: ["byProjectValue"] },
+        { table: tasksTable, indexes: ["byValue"] },
+      ]),
+    );
+    expect(scanAllSpy).toHaveBeenCalledTimes(1);
+
+    primaryScanSpy.mockClear();
+    await expect(
+      db.intervalScan(tasksTable, "byValue", [
+        { eq: [{ col: "value", val: 5 }] },
+      ]),
+    ).resolves.toEqual([]);
+    expect(primaryScanSpy).not.toHaveBeenCalled();
+  });
+
   it("preloads keys of btree indexes of cached tables only", async () => {
     const { hybrid } = await createDBs({ uncachedTables: [] });
     await expect(

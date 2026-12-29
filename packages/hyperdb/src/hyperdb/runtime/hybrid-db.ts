@@ -669,11 +669,17 @@ export class HybridDB implements HyperDB {
     }
     // As with preloadIds, this runtime's own writes are in the cache, so a
     // write still persisting while the keys are read is answered from there.
+    const indexesByTable = new Map<TableDefinition, Set<string | number>>();
+    for (const {
+      table,
+      indexes,
+    } of specs as readonly HybridIndexKeysSpecInput[]) {
+      const tableIndexes = indexesByTable.get(table) ?? new Set();
+      for (const indexName of indexes) tableIndexes.add(indexName);
+      indexesByTable.set(table, tableIndexes);
+    }
     yield* withHybridLock(state, function* () {
-      for (const {
-        table,
-        indexes,
-      } of specs as readonly HybridIndexKeysSpecInput[]) {
+      for (const [table, indexes] of indexesByTable) {
         const rows = (yield* reader.scanAll!(table)) as Row[];
         for (const indexName of indexes) {
           setKnownIndexKeys(

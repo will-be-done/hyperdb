@@ -335,9 +335,9 @@ await execAsync(
 );
 ```
 
-Like the ID set, the keys reflect the primary store when they were read: rows
-another writer adds later are not covered until `refresh` or a scan loads
-them. Uncached and schemaless tables, and hash indexes, are rejected.
+Like the ID set, the keys reflect the primary store when they were read. A
+range without keys never reads the primary store, so a row another writer adds
+there stays unseen until `refresh` loads it. Uncached and schemaless tables, and hash indexes, are rejected.
 
 When another writer sharing the primary store, such as another browser tab,
 changes rows this runtime has cached, `refresh` rereads them by ID and replaces
