@@ -20,6 +20,7 @@ import type {
   TableDefinition,
 } from "../schema/table";
 import { HyperDBError } from "../core/errors";
+import type { IndexKeys } from "./preloaded-hybrid-db-indexes";
 
 export type NormalizedInterval = {
   lower: Tuple;
@@ -41,11 +42,15 @@ export class HybridIntervalCache extends Map<string, NormalizedInterval[]> {
   // Every stored ID of a table, keyed like `exactKeys`. An ID outside the set
   // has no stored row, so looking it up needs no primary read.
   knownIds = new Map<string, Set<string>>();
+  // The keys of a btree index's stored rows, keyed like coverage. A range
+  // holding none of them has no stored row, so it needs no primary read.
+  knownIndexKeys = new Map<string, IndexKeys>();
 
   override clear(): void {
     super.clear();
     this.exactKeys.clear();
     this.knownIds.clear();
+    this.knownIndexKeys.clear();
   }
 }
 
@@ -491,6 +496,24 @@ export const setKnownIds = (
   );
 };
 
+export const setKnownIndexKeys = (
+  cachedIntervals: HybridIntervalCache,
+  table: TableDefinition,
+  indexName: string,
+  keys: IndexKeys,
+) => {
+  cachedIntervals.knownIndexKeys.set(cacheKey(table, indexName), keys);
+};
+
+const intervalBound = (interval: NormalizedInterval): TupleScanOptions => ({
+  ...(interval.lowerInclusive
+    ? { gte: interval.lower }
+    : { gt: interval.lower }),
+  ...(interval.upperInclusive
+    ? { lte: interval.upper }
+    : { lt: interval.upper }),
+});
+
 export const markIdsCached = (
   cachedIntervals: HybridIntervalCache,
   table: TableDefinition,
@@ -624,12 +647,19 @@ const scanCoverage = (
 
     return isCovered ? [exact.interval] : [];
   });
+  const keyless = target.intervals.filter((interval) =>
+    [cachedIntervals, ...additionalCachedIntervals].some((intervals) => {
+      const keys = intervals.knownIndexKeys.get(target.key);
+      return keys !== undefined && !keys.hasKeyIn(intervalBound(interval));
+    }),
+  );
   const coverLists = [
     cachedIntervals.get(target.key) ?? [],
     ...additionalCachedIntervals.map(
       (intervals) => intervals.get(target.key) ?? [],
     ),
     mergeIntervals(exactCovered),
+    keyless,
   ];
   const uncovered = coverLists.reduce(subtractIntervals, target.intervals);
   return { coverLists, uncovered };

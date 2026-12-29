@@ -3,8 +3,10 @@ import { unwrap } from "../commands/async";
 import type {
   HyperDB,
   HyperDBTx,
+  HybridIndexKeysSpecInput,
   HybridPreloadTableSpecInput,
   HybridRefreshRead,
+  ValidateHybridIndexKeysSpecs,
   ValidateHybridPreloadTableSpecs,
 } from "../core/contracts";
 import type { Op } from "./ops";
@@ -41,6 +43,7 @@ import {
   hybridIntervalScan,
   markIdsCached,
   setKnownIds,
+  setKnownIndexKeys,
   intervalFromClauses,
   mergeCoverage,
   mergeExactUniqhashCoverage,
@@ -58,6 +61,7 @@ import {
   type HybridPendingWrite,
   type HybridPersistenceFailure,
 } from "./hybrid-persistence";
+import { indexKeysOf } from "./preloaded-hybrid-db-indexes";
 import { HyperDBError } from "../core/errors";
 export { HybridDBCrashedError } from "./hybrid-persistence";
 
@@ -627,6 +631,64 @@ export class HybridDB implements HyperDB {
           table,
           yield* reader.scanIds!(table),
         );
+      }
+    });
+  }
+
+  *preloadIndexKeys<const TSpecs extends readonly HybridIndexKeysSpecInput[]>(
+    specs: TSpecs & ValidateHybridIndexKeysSpecs<TSpecs>,
+  ): Generator<DBCmd, void> {
+    this.throwIfCrashed();
+    const { primary, state } = this;
+    const traceContext = getDriverTraceContextForDB(this);
+    for (const {
+      table,
+      indexes,
+    } of specs as readonly HybridIndexKeysSpecInput[]) {
+      if (this.isUncached(table)) {
+        throw new Error(
+          `HybridDB cannot preload index keys of uncached table: ${table.tableName}`,
+        );
+      }
+      if (!table.schemaValidator) {
+        throw new Error(
+          `HybridDB cannot preload index keys of schemaless table: ${table.tableName}`,
+        );
+      }
+      for (const indexName of indexes) {
+        if (table.indexes[indexName]?.type !== "btree") {
+          throw new Error(
+            `HybridDB can preload keys of btree indexes only: ${table.tableName}.${String(indexName)}`,
+          );
+        }
+      }
+    }
+    const reader = withDriverTraceContextTrait(primary, traceContext);
+    if (!reader.scanAll) {
+      throw new Error("HybridDB primary does not support table scans");
+    }
+    // As with preloadIds, this runtime's own writes are in the cache, so a
+    // write still persisting while the keys are read is answered from there.
+    const indexesByTable = new Map<TableDefinition, Set<string | number>>();
+    for (const {
+      table,
+      indexes,
+    } of specs as readonly HybridIndexKeysSpecInput[]) {
+      const tableIndexes = indexesByTable.get(table) ?? new Set();
+      for (const indexName of indexes) tableIndexes.add(indexName);
+      indexesByTable.set(table, tableIndexes);
+    }
+    yield* withHybridLock(state, function* () {
+      for (const [table, indexes] of indexesByTable) {
+        const rows = (yield* reader.scanAll!(table)) as Row[];
+        for (const indexName of indexes) {
+          setKnownIndexKeys(
+            state.cachedIntervals,
+            table,
+            String(indexName),
+            indexKeysOf(table.indexes[indexName]!, rows),
+          );
+        }
       }
     });
   }
