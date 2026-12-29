@@ -4,6 +4,7 @@ import type {
   Row,
   ScanValue,
   SelectOptions,
+  TupleScanOptions,
   Value,
   WhereClause,
 } from "../core/primitives";
@@ -225,6 +226,10 @@ class IdBtreeIndex implements IdOnlyIndex {
 
   validateUpsert(_rows: Row[]): void {}
 
+  hasKeyIn(bound: TupleScanOptions): boolean {
+    return this.tree.values({ ...bound, limit: 1 }).length > 0;
+  }
+
   delete(ids: string[]): void {
     for (const id of ids) {
       const key = this.keysById.get(id);
@@ -317,6 +322,21 @@ class IdHashIndex implements IdOnlyIndex {
     if (this.index instanceof HashIndexTx) this.index = this.index.rollback();
   }
 }
+
+/** The stored keys of a btree index, without its rows. */
+export type IndexKeys = {
+  /** Bounds are tuples of the index columns followed by `id`. */
+  hasKeyIn(bound: TupleScanOptions): boolean;
+};
+
+export const indexKeysOf = (
+  definition: IndexDefinition,
+  rows: Row[],
+): IndexKeys => {
+  const index = new IdBtreeIndex(definition, false);
+  index.upsert(rows);
+  return index;
+};
 
 export function hashScanValues(
   column: string,

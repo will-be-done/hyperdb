@@ -3,8 +3,10 @@ import type { ActionGenerator } from "../commands/command-types";
 import type {
   HyperDB,
   HyperDBTx,
+  HybridIndexKeysSpecInput,
   HybridPreloadTableSpecInput,
   HybridRefreshRead,
+  ValidateHybridIndexKeysSpecs,
   ValidateHybridPreloadTableSpecs,
 } from "../core/contracts";
 import type {
@@ -738,6 +740,16 @@ export class SubscribableDB implements HyperDB {
     const db = this.delegateDB();
     if (!db.preloadIds) throw new Error("The wrapped DB cannot preload IDs");
     yield* db.preloadIds(tables);
+  }
+
+  *preloadIndexKeys<const TSpecs extends readonly HybridIndexKeysSpecInput[]>(
+    specs: TSpecs & ValidateHybridIndexKeysSpecs<TSpecs>,
+  ): Generator<DBCmd, void> {
+    const db = this.delegateDB();
+    if (!db.preloadIndexKeys) {
+      throw new Error("The wrapped DB cannot preload index keys");
+    }
+    yield* db.preloadIndexKeys(specs);
   }
 
   /**

@@ -14,8 +14,11 @@ export type {
 export type {
   HyperDB,
   HyperDBTx,
+  HybridIndexKeysSpec,
+  HybridIndexKeysSpecInput,
   HybridPreloadTableSpec,
   HybridPreloadTableSpecInput,
+  ValidateHybridIndexKeysSpecs,
   ValidateHybridPreloadTableSpecs,
 } from "./core/contracts";
 export * from "./core/query/bounds";

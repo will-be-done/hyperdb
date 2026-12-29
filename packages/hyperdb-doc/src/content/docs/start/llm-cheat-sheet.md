@@ -450,6 +450,9 @@ reads always hit the primary, and writes still persist with their transaction.
 
 `execAsync(db.preloadIds([table]))` loads only a table's stored IDs, so a
 `byId` lookup of an unknown ID returns nothing without a primary read.
+`execAsync(db.preloadIndexKeys([{ table, indexes: ["byParentId"] }]))` loads
+only the keys of btree indexes, so a scan over a range that no stored row falls
+in returns this runtime's own rows without a primary read.
 `execAsync(db.refresh([{ table, ids }]))` rereads rows another writer changed,
 in one readonly transaction where the driver supports one, replaces the cached copies, notifies subscribers,
 and skips rows whose own writes are still persisting.

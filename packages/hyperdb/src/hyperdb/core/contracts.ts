@@ -45,6 +45,28 @@ export type ValidateHybridPreloadTableSpecs<
     : never;
 };
 
+export type HybridIndexKeysSpec<
+  TTable extends TableDefinition = TableDefinition,
+> = {
+  table: TTable;
+  indexes: readonly Extract<keyof ExtractIndexes<TTable>, string | number>[];
+};
+
+export type HybridIndexKeysSpecInput = {
+  table: TableDefinition;
+  indexes: readonly (string | number)[];
+};
+
+export type ValidateHybridIndexKeysSpecs<
+  TSpecs extends readonly HybridIndexKeysSpecInput[],
+> = {
+  readonly [K in keyof TSpecs]: TSpecs[K] extends { table: infer TTable }
+    ? TTable extends TableDefinition
+      ? HybridIndexKeysSpec<TTable>
+      : never
+    : never;
+};
+
 export type HybridRefreshRead = {
   table: TableDefinition;
   ids: readonly string[];
@@ -104,6 +126,18 @@ export interface HyperDB {
    * lookup that misses the set is answered without reading the primary.
    */
   preloadIds?(tables: readonly TableDefinition[]): Generator<DBCmd, void>;
+  /** @internal Every stored row of the table. */
+  scanAll?<TTable extends TableDefinition>(
+    table: TTable,
+  ): Generator<DBCmd, ExtractSchema<TTable>[]>;
+  /**
+   * Loads the keys of btree indexes into a hybrid runtime, without their rows,
+   * so a range scan over keys that no stored row has is answered without
+   * reading the primary.
+   */
+  preloadIndexKeys?<const TSpecs extends readonly HybridIndexKeysSpecInput[]>(
+    specs: TSpecs & ValidateHybridIndexKeysSpecs<TSpecs>,
+  ): Generator<DBCmd, void>;
   /**
    * Rereads rows by ID from a hybrid runtime's primary, in one readonly
    * transaction where the driver supports it, and replaces their cached

@@ -441,6 +441,91 @@ describe("HybridDB", () => {
     expect(primaryScanSpy).not.toHaveBeenCalled();
   });
 
+  it("answers index ranges without preloaded keys from the cache", async () => {
+    const { db, hybrid, primary, primaryScanSpy } = await createDBs();
+    const subscribable = new SubscribableDB(hybrid);
+    const stored = [createTask(1), createTask(2), createTask(4)];
+    await new AsyncDB(primary).insert(tasksTable, stored);
+
+    await execAsync(
+      subscribable.preloadIndexKeys([
+        { table: tasksTable, indexes: ["byProjectValue"] },
+      ]),
+    );
+    primaryScanSpy.mockClear();
+    const byProject = (...projectIds: string[]) =>
+      db.intervalScan(
+        tasksTable,
+        "byProjectValue",
+        projectIds.map((projectId) => ({
+          eq: [{ col: "projectId", val: projectId }],
+        })),
+      );
+
+    await expect(byProject("c")).resolves.toEqual([]);
+    await expect(
+      db.intervalScan(tasksTable, "byProjectValue", [
+        {
+          eq: [{ col: "projectId", val: "a" }],
+          gt: [{ col: "value", val: 2 }],
+        },
+      ]),
+    ).resolves.toEqual([]);
+    expect(primaryScanSpy).not.toHaveBeenCalled();
+
+    await expect(byProject("a")).resolves.toEqual(stored.slice(0, 2));
+    expect(primaryScanSpy).toHaveBeenCalledTimes(1);
+
+    const created = { ...createTask(9), projectId: "c" };
+    await db.insert(tasksTable, [created]);
+    primaryScanSpy.mockClear();
+    await expect(byProject("c", "a")).resolves.toEqual([
+      ...stored.slice(0, 2),
+      created,
+    ]);
+    expect(primaryScanSpy).not.toHaveBeenCalled();
+  });
+
+  it("uses preloaded index keys inside write transactions", async () => {
+    const { hybrid, primary, primaryScanSpy } = await createDBs();
+    await new AsyncDB(primary).insert(tasksTable, [createTask(1)]);
+    await execAsync(
+      hybrid.preloadIndexKeys([
+        { table: tasksTable, indexes: ["byProjectValue"] },
+      ]),
+    );
+    primaryScanSpy.mockClear();
+
+    const tx = await execAsync(hybrid.beginTx());
+    await expect(
+      execAsync(
+        tx.intervalScan(tasksTable, "byProjectValue", [
+          { eq: [{ col: "projectId", val: "c" }] },
+        ]),
+      ),
+    ).resolves.toEqual([]);
+    await execAsync(tx.commit());
+    expect(primaryScanSpy).not.toHaveBeenCalled();
+  });
+
+  it("preloads keys of btree indexes of cached tables only", async () => {
+    const { hybrid } = await createDBs({ uncachedTables: [] });
+    await expect(
+      execAsync(
+        hybrid.preloadIndexKeys([{ table: tasksTable, indexes: ["byTitle"] }]),
+      ),
+    ).rejects.toThrow("btree");
+
+    const uncached = await createDBs({ uncachedTables: [tasksTable] });
+    await expect(
+      execAsync(
+        uncached.hybrid.preloadIndexKeys([
+          { table: tasksTable, indexes: ["byProjectValue"] },
+        ]),
+      ),
+    ).rejects.toThrow("uncached");
+  });
+
   it("refreshes cached rows from the primary and notifies subscribers", async () => {
     const { db, hybrid, primary, primaryScanSpy } = await createDBs();
     const subscribable = new SubscribableDB(hybrid);

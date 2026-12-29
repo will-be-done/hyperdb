@@ -322,6 +322,23 @@ await execAsync(db.preloadIds([changesTable]));
 The set reflects the primary store when it was read. Rows another writer adds
 later are not in it until something loads them.
 
+`preloadIndexKeys` does the same for ranges of btree indexes. It reads the
+table once and keeps only the keys of the listed indexes. A scan over a range
+that none of those keys falls in is served from memory, with the rows this
+runtime wrote since; a range that holds keys loads from the primary store as
+usual, once. This suits a table that most rows of another table have nothing
+in, such as the comments of an item:
+
+```ts
+await execAsync(
+  db.preloadIndexKeys([{ table: commentsTable, indexes: ["byItemId"] }]),
+);
+```
+
+Like the ID set, the keys reflect the primary store when they were read: rows
+another writer adds later are not covered until `refresh` or a scan loads
+them. Uncached and schemaless tables, and hash indexes, are rejected.
+
 When another writer sharing the primary store, such as another browser tab,
 changes rows this runtime has cached, `refresh` rereads them by ID and replaces
 the cached copies. It reads every listed table in one readonly transaction
