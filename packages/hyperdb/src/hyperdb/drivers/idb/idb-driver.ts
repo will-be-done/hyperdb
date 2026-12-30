@@ -1322,11 +1322,13 @@ class IdbDriverReadonlyTx implements DBDriverTX {
               traceContext: options.traceContext,
               mode: active.tx.mode,
             });
-            this.finishSharedActive(active, true);
+            // Stop sharing it without aborting: concurrent scans may still
+            // have requests in flight on it, and it commits once they finish.
+            this.finishSharedActive(active, false);
             continue;
           }
 
-          this.finishSharedActive(active, true);
+          this.finishSharedActive(active, false);
           throw error;
         }
       }
