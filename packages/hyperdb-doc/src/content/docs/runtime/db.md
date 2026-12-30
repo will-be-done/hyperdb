@@ -194,8 +194,8 @@ row was first loaded through a different index.
 
 A cache miss reads the primary store without HybridDB's lock, so writes never
 wait for it. Its rows enter the cache only if no commit, refresh, preload, or
-other miss changed the cache in its range during the read, and no write
-transaction holds the lock at that moment. Otherwise they answer the read and
+other miss changed any of those rows in the cache during the read, and no
+write transaction holds the lock at that moment. Otherwise they answer the read and
 stay out of the cache, and the next read of that range goes to the primary
 store again. Selector stores rerun a selector when a commit lands during its
 run, so it then sees the write. While `loadTables` runs, misses wait for it.

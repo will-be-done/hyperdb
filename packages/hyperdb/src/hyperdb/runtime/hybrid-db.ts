@@ -77,11 +77,13 @@ type HybridDBState = {
   missReads: Set<HybridMissRead>;
 };
 
-// A miss's rows are what the primary held when it read them. Once the cache
-// changes in its range, they answer the read but must not enter the cache.
+// A miss's rows are what the primary held when it read them. A fill upserts
+// them by ID, so once the cache changed one of those rows, they answer the read
+// but must not enter the cache. Rows that entered or left the range under other
+// IDs are already in the cache as they are now.
 type HybridMissRead = {
-  table: TableDefinition;
-  target: IntervalTarget;
+  tableName: string;
+  changedIds: Set<string>;
   stale: boolean;
 };
 
@@ -91,6 +93,8 @@ type HybridDBTxState = {
   pendingIdsByTable: Map<TableDefinition, Set<string>>;
   // Rows of uncached tables this transaction put in its cache transaction.
   uncachedRowIds: Map<TableDefinition, Set<string>>;
+  // Rows its scans loaded from the primary, published to the cache on commit.
+  loadedRowIds: Map<string, Set<string>>;
   committed: RefVar<boolean>;
   rollbacked: RefVar<boolean>;
   txCounter: RefVar<number>;
@@ -99,6 +103,8 @@ type HybridDBTxState = {
 
 type HybridReadonlyTxState = {
   primaryTx?: HyperDBTx;
+  // Concurrent scans of one transaction open a single primary transaction.
+  primaryTxLock: AwaitLock;
   rollbacked: RefVar<boolean>;
   txCounter: RefVar<number>;
 };
@@ -168,6 +174,7 @@ const createHybridDBTxState = (releaseLock: () => void): HybridDBTxState => ({
   pendingWrites: [],
   pendingIdsByTable: new Map(),
   uncachedRowIds: new Map(),
+  loadedRowIds: new Map(),
   committed: refVar(false),
   rollbacked: refVar(false),
   txCounter: refVar(1),
@@ -175,6 +182,7 @@ const createHybridDBTxState = (releaseLock: () => void): HybridDBTxState => ({
 });
 
 const createHybridReadonlyTxState = (): HybridReadonlyTxState => ({
+  primaryTxLock: new AwaitLock(),
   rollbacked: refVar(false),
   txCounter: refVar(1),
 });
@@ -246,25 +254,19 @@ function* withHybridLock<T>(
   }
 }
 
-function markMissReadsStale(
+// Records cache changes to rows of a table for the misses reading it. Without
+// IDs, every row may have changed; without a table, every table.
+function markMissReadsChanged(
   state: HybridDBState,
-  writes: readonly HybridPendingWrite[],
+  tableName?: string,
+  ids?: Iterable<string>,
 ): void {
+  if (state.missReads.size === 0) return;
+  const changed = ids && [...ids];
   for (const read of state.missReads) {
-    if (pendingWritesMatchTarget(writes, read.table, read.target)) {
-      read.stale = true;
-    }
-  }
-}
-
-// For cache changes whose previous rows are unknown. Without a table, every
-// miss goes stale.
-function markTableMissReadsStale(
-  state: HybridDBState,
-  table?: TableDefinition,
-): void {
-  for (const read of state.missReads) {
-    if (!table || read.table === table) read.stale = true;
+    if (tableName !== undefined && read.tableName !== tableName) continue;
+    if (!changed) read.stale = true;
+    else for (const id of changed) read.changedIds.add(id);
   }
 }
 
@@ -273,6 +275,7 @@ function markTableMissReadsStale(
 function* withHybridRootWrite(
   state: HybridDBState,
   table: TableDefinition,
+  ids: Iterable<string>,
   run: () => Generator<DBCmd, void>,
 ): Generator<DBCmd, void> {
   yield* withHybridLock(state, function* () {
@@ -281,7 +284,7 @@ function* withHybridRootWrite(
     try {
       yield* run();
     } finally {
-      markTableMissReadsStale(state, table);
+      markMissReadsChanged(state, table.tableName, ids);
       release();
     }
   });
@@ -513,7 +516,7 @@ export class HybridDB implements HyperDB {
         yield* cache.loadTables(tables);
         state.cachedIntervals.clear();
       } finally {
-        markTableMissReadsStale(state);
+        markMissReadsChanged(state);
         state.loadingTables--;
       }
     });
@@ -554,7 +557,11 @@ export class HybridDB implements HyperDB {
             table,
             rows,
           );
-          markTableMissReadsStale(state, table);
+          markMissReadsChanged(
+            state,
+            table.tableName,
+            rows.map((row) => String(row.id)),
+          );
         }
 
         markPreloadCoverage(state.cachedIntervals, spec);
@@ -623,7 +630,11 @@ export class HybridDB implements HyperDB {
             table,
             loaded,
           );
-          markTableMissReadsStale(state, table);
+          markMissReadsChanged(
+            state,
+            table.tableName,
+            loaded.map((row) => String(row.id)),
+          );
           mergeExactUniqhashCoverageForRows(
             state.cachedIntervals,
             table,
@@ -806,7 +817,6 @@ export class HybridDB implements HyperDB {
           table,
           ids,
           stored,
-          cached,
           upserts,
           deletes,
           replaced,
@@ -834,20 +844,11 @@ export class HybridDB implements HyperDB {
           yield* cacheTx.rollback();
           throw error;
         }
-        markMissReadsStale(
-          state,
-          changes.flatMap(({ table, ids, stored, cached }) =>
-            ids.map((id) => ({
-              table,
-              id,
-              oldValue: cached.get(id),
-              newValue: stored.get(id),
-              oldValueKnown: true,
-            })),
-          ),
-        );
       }
 
+      // Confirmed absent rows count too: a miss must not bring them back.
+      for (const { table, ids } of plans)
+        markMissReadsChanged(state, table.tableName, ids);
       for (const { table, ids, stored, replaced } of changes) {
         forgetExactUniqhashCoverageForRows(
           state.cachedIntervals,
@@ -947,7 +948,7 @@ export class HybridDB implements HyperDB {
         rows: Row[],
         fill: () => Generator<DBCmd, void>,
       ) => Generator<DBCmd, void>,
-      onRead?: (target: IntervalTarget) => void,
+      onRead?: () => void,
     ) =>
       hybridIntervalScan(
         primary,
@@ -970,7 +971,7 @@ export class HybridDB implements HyperDB {
             );
           },
           beforePersistentScan: function* (target: IntervalTarget) {
-            onRead?.(target);
+            onRead?.();
             yield* waitForPendingPersistenceForScan(
               table,
               indexName,
@@ -992,28 +993,34 @@ export class HybridDB implements HyperDB {
     try {
       return yield* scan(
         function* (rows, fill) {
-          if (read!.stale || state.loadingTables > 0) return;
+          if (
+            read!.stale ||
+            state.loadingTables > 0 ||
+            rows.some((row) => read!.changedIds.has(String(row.id)))
+          ) {
+            return;
+          }
           if (!state.lock.tryAcquire()) return;
           try {
             yield* fill();
           } finally {
             state.lock.release();
           }
-          // Another miss may have read the range before these rows changed.
-          markMissReadsStale(
+          // Another miss may have read these rows before they changed.
+          markMissReadsChanged(
             state,
-            rows.map((row) => ({
-              table,
-              id: String(row.id),
-              newValue: row,
-              oldValueKnown: true,
-            })),
+            table.tableName,
+            rows.map((row) => String(row.id)),
           );
         },
-        (target) => {
-          // Registered before checking pending writes: any later commit in the
-          // range marks it stale.
-          read = { table, target, stale: false };
+        () => {
+          // Registered before checking pending writes: any later change to a
+          // row it reads is recorded.
+          read = {
+            tableName: table.tableName,
+            changedIds: new Set(),
+            stale: false,
+          };
           state.missReads.add(read);
         },
       );
@@ -1031,17 +1038,22 @@ export class HybridDB implements HyperDB {
     const uncached = this.isUncached(table);
     const traceContext = getDriverTraceContextForDB(this);
     yield* this.waitForPendingPersistence();
-    yield* withHybridRootWrite(this.state, table, function* () {
-      yield* withDriverTraceContextTrait(primary, traceContext).insert(
-        table,
-        records,
-      );
-      if (uncached) return;
-      yield* withDriverTraceContextTrait(cache, traceContext).insert(
-        table,
-        records,
-      );
-    });
+    yield* withHybridRootWrite(
+      this.state,
+      table,
+      records.map((record) => String(record.id)),
+      function* () {
+        yield* withDriverTraceContextTrait(primary, traceContext).insert(
+          table,
+          records,
+        );
+        if (uncached) return;
+        yield* withDriverTraceContextTrait(cache, traceContext).insert(
+          table,
+          records,
+        );
+      },
+    );
   }
 
   *upsert<TTable extends TableDefinition>(
@@ -1053,17 +1065,22 @@ export class HybridDB implements HyperDB {
     const uncached = this.isUncached(table);
     const traceContext = getDriverTraceContextForDB(this);
     yield* this.waitForPendingPersistence();
-    yield* withHybridRootWrite(this.state, table, function* () {
-      yield* withDriverTraceContextTrait(primary, traceContext).upsert(
-        table,
-        records,
-      );
-      if (uncached) return;
-      yield* withDriverTraceContextTrait(cache, traceContext).upsert(
-        table,
-        records,
-      );
-    });
+    yield* withHybridRootWrite(
+      this.state,
+      table,
+      records.map((record) => String(record.id)),
+      function* () {
+        yield* withDriverTraceContextTrait(primary, traceContext).upsert(
+          table,
+          records,
+        );
+        if (uncached) return;
+        yield* withDriverTraceContextTrait(cache, traceContext).upsert(
+          table,
+          records,
+        );
+      },
+    );
   }
 
   *delete<TTable extends TableDefinition>(
@@ -1075,7 +1092,7 @@ export class HybridDB implements HyperDB {
     const uncached = this.isUncached(table);
     const traceContext = getDriverTraceContextForDB(this);
     yield* this.waitForPendingPersistence();
-    yield* withHybridRootWrite(this.state, table, function* () {
+    yield* withHybridRootWrite(this.state, table, ids, function* () {
       yield* withDriverTraceContextTrait(primary, traceContext).delete(
         table,
         ids,
@@ -1349,18 +1366,19 @@ class HybridDBReadonlyTx implements HyperDBTx {
     const getPrimaryForRead = function* (
       this: HybridDBReadonlyTx,
     ): Generator<DBCmd, HyperDB> {
-      if (this.state.primaryTx) {
-        return withDriverTraceContextTrait(this.state.primaryTx, traceContext);
-      }
-
       const { primary } = this.hybridDB;
       const tracePrimary = withDriverTraceContextTrait(primary, traceContext);
-      const tx = tracePrimary.canUseReadonlyTransactionsForSelectors()
-        ? yield* tracePrimary.beginTx("readonly")
-        : undefined;
-
-      this.state.primaryTx = tx;
-      return tx ?? tracePrimary;
+      if (!tracePrimary.canUseReadonlyTransactionsForSelectors()) {
+        return tracePrimary;
+      }
+      const lock = this.state.primaryTxLock;
+      if (!lock.tryAcquire()) yield* unwrap(lock.acquireAsync());
+      try {
+        this.state.primaryTx ??= yield* tracePrimary.beginTx("readonly");
+      } finally {
+        lock.release();
+      }
+      return withDriverTraceContextTrait(this.state.primaryTx, traceContext);
     }.bind(this);
     const cachedRows = yield* scanCachedWithoutLock(
       state,
@@ -1566,6 +1584,10 @@ class HybridDBTx implements HyperDBTx {
             table,
             loaded.map((row) => row.id),
           );
+          this.trackLoadedRows(
+            table,
+            loaded.map((row) => String(row.id)),
+          );
           return loaded;
         },
         returnCacheAfterPersistentScan: (target) =>
@@ -1687,7 +1709,14 @@ class HybridDBTx implements HyperDBTx {
         yield* this.cacheTx.delete(table, [...ids]);
       }
       yield* this.cacheTx.commit();
-      markMissReadsStale(this.hybridDB.state, this.state.pendingWrites);
+      for (const write of this.state.pendingWrites) {
+        markMissReadsChanged(this.hybridDB.state, write.table.tableName, [
+          write.id,
+        ]);
+      }
+      for (const [tableName, ids] of this.state.loadedRowIds) {
+        markMissReadsChanged(this.hybridDB.state, tableName, ids);
+      }
       mergeExactUniqhashWriteCoverage(
         this.state.cachedIntervals,
         this.state.pendingWrites.filter(
@@ -1751,6 +1780,16 @@ class HybridDBTx implements HyperDBTx {
         "Cannot modify a rollbacked tx",
       );
     }
+  }
+
+  private trackLoadedRows(table: TableDefinition, ids: string[]): void {
+    if (ids.length === 0) return;
+    let tableIds = this.state.loadedRowIds.get(table.tableName);
+    if (!tableIds) {
+      tableIds = new Set();
+      this.state.loadedRowIds.set(table.tableName, tableIds);
+    }
+    for (const id of ids) tableIds.add(id);
   }
 
   private trackUncachedRows(table: TableDefinition, ids: string[]): void {

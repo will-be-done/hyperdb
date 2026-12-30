@@ -10,6 +10,7 @@ import { AsyncDB } from "../test-utils/async-db";
 import { BptreeInmemDriver } from "../drivers/inmemory/bptree-inmem-driver";
 import { defineTable } from "../schema/table";
 import { v } from "../schema/values";
+import { defineAnnotation } from "../schema/annotations";
 import {
   createSelector,
   getSubscribableHybridCacheDB,
@@ -1774,6 +1775,123 @@ describe("HybridDB", () => {
 
     resumeScan.resolve();
     await expect(slowRead).resolves.toEqual([createTask(5)]);
+  });
+
+  it("does not let a read miss through a table copy overwrite a write", async () => {
+    const { db, hybrid, primary, cache } = await createDBs();
+    await new AsyncDB(primary).insert(tasksTable, [createTask(1)]);
+
+    const scan = holdNextPrimaryScan(primary);
+    const read = execAsync(
+      hybrid.intervalScan(
+        tasksTable.with(defineAnnotation("test.copy")()),
+        "byValue",
+        byValueRange(1, 2),
+      ),
+    );
+    await scan.read;
+    const renamed = createTask(1, "Renamed");
+    await db.upsert(tasksTable, [renamed]);
+
+    scan.resume();
+    await expect(read).resolves.toEqual([createTask(1)]);
+    expect(await cachedRow(cache, "001")).toEqual([renamed]);
+  });
+
+  it("does not let a read miss bring back a row a refresh found deleted", async () => {
+    const { db, hybrid, primary, cache } = await createDBs();
+    const stored = new AsyncDB(primary);
+    await stored.insert(tasksTable, [createTask(1)]);
+
+    const scan = holdNextPrimaryScan(primary);
+    const read = db.intervalScan(tasksTable, "byValue", byValueRange(1, 2));
+    await scan.read;
+    await stored.delete(tasksTable, ["001"]);
+    await execAsync(hybrid.refresh([{ table: tasksTable, ids: ["001"] }]));
+
+    scan.resume();
+    await expect(read).resolves.toEqual([createTask(1)]);
+    expect(await cachedRow(cache, "001")).toEqual([]);
+  });
+
+  it("does not let a read miss overwrite a row that moved out of its range", async () => {
+    const { db, primary, cache } = await createDBs();
+    const stored = new AsyncDB(primary);
+    await stored.insert(tasksTable, [createTask(1)]);
+
+    const scan = holdNextPrimaryScan(primary);
+    const read = db.intervalScan(tasksTable, "byValue", byValueRange(1, 2));
+    await scan.read;
+    const moved = { ...createTask(1), value: 8 };
+    await stored.upsert(tasksTable, [moved]);
+    await expect(
+      db.intervalScan(tasksTable, "byValue", [
+        { eq: [{ col: "value", val: 8 }] },
+      ]),
+    ).resolves.toEqual([moved]);
+
+    scan.resume();
+    await expect(read).resolves.toEqual([createTask(1)]);
+    expect(await cachedRow(cache, "001")).toEqual([moved]);
+  });
+
+  it("does not let a read miss overwrite rows a committed transaction loaded", async () => {
+    const { db, primary, cache } = await createDBs();
+    const stored = new AsyncDB(primary);
+    await stored.insert(tasksTable, [createTask(1)]);
+
+    const scan = holdNextPrimaryScan(primary);
+    const read = db.intervalScan(tasksTable, "byValue", byValueRange(1, 2));
+    await scan.read;
+    const fromOtherTab = createTask(1, "From another tab");
+    await stored.upsert(tasksTable, [fromOtherTab]);
+    const tx = await db.beginTx();
+    await expect(
+      tx.intervalScan(tasksTable, "byIds", [
+        { eq: [{ col: "id", val: "001" }] },
+      ]),
+    ).resolves.toEqual([fromOtherTab]);
+    await tx.commit();
+
+    scan.resume();
+    await expect(read).resolves.toEqual([createTask(1)]);
+    expect(await cachedRow(cache, "001")).toEqual([fromOtherTab]);
+  });
+
+  it("opens one primary transaction for concurrent misses of a readonly transaction", async () => {
+    const { hybrid, primary } = await createDBs();
+    await new AsyncDB(primary).insert(tasksTable, [
+      createTask(1),
+      createTask(5),
+    ]);
+    vi.spyOn(primary, "canUseReadonlyTransactionsForSelectors").mockReturnValue(
+      true,
+    );
+    const originalBeginTx = DB.prototype.beginTx.bind(primary);
+    const beginTx = vi
+      .spyOn(primary, "beginTx")
+      .mockImplementation(function* (mode) {
+        yield* unwrap(waitOneTurn());
+        return yield* originalBeginTx(mode);
+      });
+
+    const reader = execSync(hybrid.beginTx("readonly"));
+    await expect(
+      Promise.all([
+        execAsync(
+          reader.intervalScan(tasksTable, "byValue", [
+            { eq: [{ col: "value", val: 1 }] },
+          ]),
+        ),
+        execAsync(
+          reader.intervalScan(tasksTable, "byValue", [
+            { eq: [{ col: "value", val: 5 }] },
+          ]),
+        ),
+      ]),
+    ).resolves.toEqual([[createTask(1)], [createTask(5)]]);
+    await execAsync(reader.rollback());
+    expect(beginTx).toHaveBeenCalledTimes(1);
   });
 
   it("answers read misses while a write transaction holds the lock, without filling the cache", async () => {
