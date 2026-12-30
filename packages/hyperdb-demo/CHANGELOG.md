@@ -1,5 +1,13 @@
 # @will-be-done/hyperdb-demo-app
 
+## 0.0.30
+
+### Patch Changes
+
+- Updated dependencies [1a56a9b]
+  - @will-be-done/hyperdb@0.18.1
+  - @will-be-done/hyperdb-devtool@0.5.0
+
 ## 0.0.29
 
 ### Patch Changes
