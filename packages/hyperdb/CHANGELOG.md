@@ -1,5 +1,13 @@
 # @will-be-done/hyperdb
 
+## 0.18.1
+
+### Patch Changes
+
+- 1a56a9b: The IndexedDB driver no longer aborts a shared readonly transaction when one
+  scan on it fails or reopens it, so concurrent scans on it finish instead of
+  failing with `AbortError`.
+
 ## 0.18.0
 
 ### Minor Changes
