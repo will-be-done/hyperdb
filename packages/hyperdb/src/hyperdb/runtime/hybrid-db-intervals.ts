@@ -726,6 +726,12 @@ export function* hybridIntervalScan<TTable extends TableDefinition>(
     ) => ExtractSchema<TTable>[];
     onPersistentScan?: (info: HybridPersistentScanDebugInfo) => void;
     returnCacheAfterPersistentScan?: (target: IntervalTarget) => boolean;
+    // Decides whether rows read from the primary enter the cache; runs `fill`
+    // to load them. Without it they always do.
+    fillCache?: (
+      rows: Row[],
+      fill: () => Generator<DBCmd, void>,
+    ) => Generator<DBCmd, void>;
     // Reads the primary only: nothing is served from or loaded into the cache.
     uncached?: boolean;
   } = {},
@@ -812,30 +818,37 @@ export function* hybridIntervalScan<TTable extends TableDefinition>(
   const primaryRows =
     options.filterPersistentRows?.(target, persistentRows) ?? persistentRows;
 
-  if (primaryRows.length > 0) {
-    // Stored rows are valid write input.
-    yield* cache.upsert(table, primaryRows as ExtractSchemaInput<TTable>[]);
-    mergeExactUniqhashCoverageForRows(
-      cachedIntervals,
-      table,
-      primaryRows as Row[],
-    );
-  }
+  const fill = function* (): Generator<DBCmd, void> {
+    if (primaryRows.length > 0) {
+      // Stored rows are valid write input.
+      yield* cache.upsert(table, primaryRows as ExtractSchemaInput<TTable>[]);
+      mergeExactUniqhashCoverageForRows(
+        cachedIntervals,
+        table,
+        primaryRows as Row[],
+      );
+    }
 
-  const fullyLoaded =
-    selectOptions?.limit === undefined ||
-    primaryRows.length < selectOptions.limit;
-  const loadedIntervals = fullyLoaded
-    ? target.intervals
-    : target.supportsPartialLimitCoverage
-      ? intervalsForLimitedRows(
-          target.intervals,
-          primaryRows as Row[],
-          target.indexCols,
-          selectOptions.order,
-        )
-      : [];
-  mergeCoverage(cachedIntervals, target.key, loadedIntervals);
+    const fullyLoaded =
+      selectOptions?.limit === undefined ||
+      primaryRows.length < selectOptions.limit;
+    const loadedIntervals = fullyLoaded
+      ? target.intervals
+      : target.supportsPartialLimitCoverage
+        ? intervalsForLimitedRows(
+            target.intervals,
+            primaryRows as Row[],
+            target.indexCols,
+            selectOptions.order,
+          )
+        : [];
+    mergeCoverage(cachedIntervals, target.key, loadedIntervals);
+  };
+  if (options.fillCache) {
+    yield* options.fillCache(primaryRows as Row[], fill);
+  } else {
+    yield* fill();
+  }
 
   if (options.returnCacheAfterPersistentScan?.(target)) {
     return yield* cache.intervalScan(table, indexName, clauses, selectOptions);
