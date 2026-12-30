@@ -623,6 +623,67 @@ describe("IdbDriver", () => {
     },
   );
 
+  it("keeps a shared readonly transaction alive for other scans when one reopens", async () => {
+    const db = await createDB();
+    await execAsync(db.loadTables([tasksTable]));
+    const task = {
+      id: "task-1",
+      title: "First",
+      projectId: "project-1",
+      rank: 1,
+    };
+    await execAsync(db.insert(tasksTable, [task]));
+
+    const method =
+      "getAllRecords" in IDBIndex.prototype ? "getAllRecords" : "getAll";
+    const original = (
+      IDBIndex.prototype as unknown as Record<
+        string,
+        (...args: unknown[]) => IDBRequest
+      >
+    )[method]!;
+    const spy = vi.spyOn(
+      IDBIndex.prototype as unknown as Record<
+        string,
+        (...args: unknown[]) => IDBRequest
+      >,
+      method,
+    );
+    let calls = 0;
+    spy.mockImplementation(function (this: IDBIndex, ...args: unknown[]) {
+      calls++;
+      // The second scan starts while the first one's request is pending.
+      if (calls === 2) {
+        throw new DOMException(
+          "The transaction is not active.",
+          "TransactionInactiveError",
+        );
+      }
+      return original.apply(this, args);
+    });
+    const scan = async () => {
+      const tx = await execAsync(db.beginTx("readonly"));
+      try {
+        return await execAsync(
+          tx.intervalScan(tasksTable, "byProjectRank", [
+            { eq: [{ col: "projectId", val: "project-1" }] },
+          ]),
+        );
+      } finally {
+        await execAsync(tx.rollback());
+      }
+    };
+
+    try {
+      await expect(Promise.all([scan(), scan()])).resolves.toEqual([
+        [task],
+        [task],
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("does not open an IDB readonly transaction for cached HybridDB reads", async () => {
     const dbName = uniqueTestDBName("hyperdb-idb-driver");
     await deleteDatabase(dbName);
