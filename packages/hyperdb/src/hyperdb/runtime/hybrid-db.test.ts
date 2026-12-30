@@ -1798,6 +1798,41 @@ describe("HybridDB", () => {
     expect(await cachedRow(cache, "001")).toEqual([renamed]);
   });
 
+  it("makes a read miss through a table copy wait for a pending write", async () => {
+    const { db, hybrid, primary } = await createDBs();
+    await new AsyncDB(primary).insert(tasksTable, [createTask(1)]);
+    const persistCommitStarted = deferred();
+    const resumePersistCommit = deferred();
+    const originalBeginTx = primary.beginTx.bind(primary);
+    vi.spyOn(primary, "beginTx").mockImplementation(function* (mode) {
+      const tx = yield* originalBeginTx(mode);
+      if (mode === "readwrite" || mode === undefined) {
+        const originalCommit = tx.commit.bind(tx);
+        vi.spyOn(tx, "commit").mockImplementation(function* () {
+          persistCommitStarted.resolve();
+          yield* unwrap(resumePersistCommit.promise);
+          return yield* originalCommit();
+        });
+      }
+      return tx;
+    });
+    const renamed = createTask(1, "Renamed");
+    const tx = await db.beginTx();
+    await tx.upsert(tasksTable, [renamed]);
+    await tx.commit();
+    await persistCommitStarted.promise;
+
+    const read = execAsync(
+      hybrid.intervalScan(
+        tasksTable.with(defineAnnotation("test.copy")()),
+        "byValue",
+        byValueRange(1, 2),
+      ),
+    );
+    resumePersistCommit.resolve();
+    await expect(read).resolves.toEqual([renamed]);
+  });
+
   it("does not let a read miss bring back a row a refresh found deleted", async () => {
     const { db, hybrid, primary, cache } = await createDBs();
     const stored = new AsyncDB(primary);

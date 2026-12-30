@@ -296,7 +296,7 @@ function pendingWriteMatchReason(
   table: TableDefinition,
   target: IntervalTarget,
 ): HybridDBPendingPersistenceWaitReason | undefined {
-  if (write.table !== table) return undefined;
+  if (write.table.tableName !== table.tableName) return undefined;
   const oldValueMatches =
     write.oldValue !== undefined &&
     rowMatchesIntervalTarget(write.oldValue, target);
@@ -447,7 +447,7 @@ function pendingRowIds(
   const ids = new Set<string>();
   for (const batch of persistence.pending) {
     for (const write of batch.writes) {
-      if (write.table === table) ids.add(write.id);
+      if (write.table.tableName === table.tableName) ids.add(write.id);
     }
   }
   return ids;
