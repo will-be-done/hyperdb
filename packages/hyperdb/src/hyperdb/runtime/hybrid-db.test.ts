@@ -10,6 +10,7 @@ import { AsyncDB } from "../test-utils/async-db";
 import { BptreeInmemDriver } from "../drivers/inmemory/bptree-inmem-driver";
 import { defineTable } from "../schema/table";
 import { v } from "../schema/values";
+import { defineAnnotation } from "../schema/annotations";
 import {
   createSelector,
   getSubscribableHybridCacheDB,
@@ -1576,31 +1577,47 @@ describe("HybridDB", () => {
     expect(primaryScanSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("serializes read miss cache fill against transactions", async () => {
-    const { db, primary } = await createDBs();
-    const tasks = [createTask(1), createTask(2)];
-    await new AsyncDB(primary).insert(tasksTable, tasks);
-
-    const scanStarted = deferred();
-    const resumeScan = deferred();
+  const holdNextPrimaryScan = (primary: DB) => {
+    const read = deferred();
+    const resume = deferred();
     const originalPrimaryScan = DB.prototype.intervalScan.bind(primary);
-    vi.spyOn(primary, "intervalScan").mockImplementation(
+    vi.spyOn(primary, "intervalScan").mockImplementationOnce(
       function* (table, indexName, clauses, selectOptions) {
-        scanStarted.resolve();
-        yield* unwrap(resumeScan.promise);
-        return yield* originalPrimaryScan(
+        const rows = yield* originalPrimaryScan(
           table,
           indexName,
           clauses,
           selectOptions,
         );
+        read.resolve();
+        yield* unwrap(resume.promise);
+        return rows;
       },
     );
+    return { read: read.promise, resume: resume.resolve };
+  };
 
-    const readPromise = db.intervalScan(tasksTable, "byValue", [
-      { gte: [{ col: "value", val: 1 }], lte: [{ col: "value", val: 2 }] },
+  const byValueRange = (min: number, max: number) => [
+    { gte: [{ col: "value", val: min }], lte: [{ col: "value", val: max }] },
+  ];
+
+  const cachedRow = async (cache: DB, id: string) =>
+    new AsyncDB(cache).intervalScan(tasksTable, "byIds", [
+      { eq: [{ col: "id", val: id }] },
     ]);
-    await scanStarted.promise;
+
+  it("lets writes commit while a read miss reads the primary", async () => {
+    const { db, primary, cache } = await createDBs();
+    const tasks = [createTask(1), createTask(2)];
+    await new AsyncDB(primary).insert(tasksTable, tasks);
+
+    const scan = holdNextPrimaryScan(primary);
+    const readPromise = db.intervalScan(
+      tasksTable,
+      "byValue",
+      byValueRange(1, 2),
+    );
+    await scan.read;
 
     let txResolved = false;
     const txPromise = db.beginTx().then((tx) => {
@@ -1608,14 +1625,96 @@ describe("HybridDB", () => {
       return tx;
     });
     await waitOneTurn();
-    expect(txResolved).toBe(false);
-
-    resumeScan.resolve();
-    await expect(readPromise).resolves.toEqual(tasks);
-
-    const tx = await txPromise;
     expect(txResolved).toBe(true);
-    await tx.rollback();
+    const tx = await txPromise;
+    const renamed = createTask(1, "Renamed");
+    await tx.upsert(tasksTable, [renamed]);
+    await tx.commit();
+
+    scan.resume();
+    // What the primary held when the miss read it.
+    await expect(readPromise).resolves.toEqual(tasks);
+    // Those rows did not replace the commit in the cache.
+    expect(await cachedRow(cache, "001")).toEqual([renamed]);
+    await expect(
+      db.intervalScan(tasksTable, "byValue", byValueRange(1, 2)),
+    ).resolves.toEqual([renamed, createTask(2)]);
+  });
+
+  it("fills the cache from a read miss when writes elsewhere commit during it", async () => {
+    const { db, primary, primaryScanSpy } = await createDBs();
+    const tasks = [createTask(1), createTask(2)];
+    await new AsyncDB(primary).insert(tasksTable, tasks);
+
+    const scan = holdNextPrimaryScan(primary);
+    const readPromise = db.intervalScan(
+      tasksTable,
+      "byValue",
+      byValueRange(1, 2),
+    );
+    await scan.read;
+    const tx = await db.beginTx();
+    await tx.insert(tasksTable, [createTask(8)]);
+    await tx.commit();
+
+    scan.resume();
+    await expect(readPromise).resolves.toEqual(tasks);
+    const primaryReads = primaryScanSpy.mock.calls.length;
+    await expect(
+      db.intervalScan(tasksTable, "byValue", byValueRange(1, 2)),
+    ).resolves.toEqual(tasks);
+    expect(primaryScanSpy.mock.calls.length).toBe(primaryReads);
+  });
+
+  it("does not let a read miss overwrite a refresh that landed during it", async () => {
+    const { db, hybrid, primary, cache } = await createDBs();
+    const stored = new AsyncDB(primary);
+    await stored.insert(tasksTable, [createTask(1)]);
+
+    const scan = holdNextPrimaryScan(primary);
+    const readPromise = db.intervalScan(
+      tasksTable,
+      "byValue",
+      byValueRange(1, 2),
+    );
+    await scan.read;
+    // Another tab's write, loaded by refresh.
+    const fromOtherTab = createTask(1, "From another tab");
+    await stored.upsert(tasksTable, [fromOtherTab]);
+    const refreshed = execAsync(
+      hybrid.refresh([{ table: tasksTable, ids: ["001"] }]),
+    );
+    await waitOneTurn();
+
+    scan.resume();
+    await refreshed;
+    await expect(readPromise).resolves.toEqual([createTask(1)]);
+    expect(await cachedRow(cache, "001")).toEqual([fromOtherTab]);
+  });
+
+  it("does not let a read miss overwrite a newer miss of the same rows", async () => {
+    const { db, primary, cache } = await createDBs();
+    const stored = new AsyncDB(primary);
+    await stored.insert(tasksTable, [createTask(1)]);
+
+    const scan = holdNextPrimaryScan(primary);
+    const olderRead = db.intervalScan(
+      tasksTable,
+      "byValue",
+      byValueRange(1, 2),
+    );
+    await scan.read;
+    const fromOtherTab = createTask(1, "From another tab");
+    await stored.upsert(tasksTable, [fromOtherTab]);
+    await expect(
+      db.intervalScan(tasksTable, "byValue", [
+        { eq: [{ col: "value", val: 1 }] },
+      ]),
+    ).resolves.toEqual([fromOtherTab]);
+
+    scan.resume();
+    await expect(olderRead).resolves.toEqual([createTask(1)]);
+    expect(await cachedRow(cache, "001")).toEqual([fromOtherTab]);
   });
 
   it("serves cached scans without waiting for a held lock", async () => {
@@ -1678,23 +1777,183 @@ describe("HybridDB", () => {
     await expect(slowRead).resolves.toEqual([createTask(5)]);
   });
 
-  it("makes scans that need the primary wait for a held lock", async () => {
-    const { db } = await createDBs();
-    const writer = await db.beginTx();
+  it("does not let a read miss through a table copy overwrite a write", async () => {
+    const { db, hybrid, primary, cache } = await createDBs();
+    await new AsyncDB(primary).insert(tasksTable, [createTask(1)]);
 
-    let read = false;
-    const readPromise = db
-      .intervalScan(tasksTable, "byValue", [{ eq: [{ col: "value", val: 1 }] }])
-      .then((rows) => {
-        read = true;
-        return rows;
+    const scan = holdNextPrimaryScan(primary);
+    const read = execAsync(
+      hybrid.intervalScan(
+        tasksTable.with(defineAnnotation("test.copy")()),
+        "byValue",
+        byValueRange(1, 2),
+      ),
+    );
+    await scan.read;
+    const renamed = createTask(1, "Renamed");
+    await db.upsert(tasksTable, [renamed]);
+
+    scan.resume();
+    await expect(read).resolves.toEqual([createTask(1)]);
+    expect(await cachedRow(cache, "001")).toEqual([renamed]);
+  });
+
+  it("makes a read miss through a table copy wait for a pending write", async () => {
+    const { db, hybrid, primary } = await createDBs();
+    await new AsyncDB(primary).insert(tasksTable, [createTask(1)]);
+    const persistCommitStarted = deferred();
+    const resumePersistCommit = deferred();
+    const originalBeginTx = primary.beginTx.bind(primary);
+    vi.spyOn(primary, "beginTx").mockImplementation(function* (mode) {
+      const tx = yield* originalBeginTx(mode);
+      if (mode === "readwrite" || mode === undefined) {
+        const originalCommit = tx.commit.bind(tx);
+        vi.spyOn(tx, "commit").mockImplementation(function* () {
+          persistCommitStarted.resolve();
+          yield* unwrap(resumePersistCommit.promise);
+          return yield* originalCommit();
+        });
+      }
+      return tx;
+    });
+    const renamed = createTask(1, "Renamed");
+    const tx = await db.beginTx();
+    await tx.upsert(tasksTable, [renamed]);
+    await tx.commit();
+    await persistCommitStarted.promise;
+
+    const read = execAsync(
+      hybrid.intervalScan(
+        tasksTable.with(defineAnnotation("test.copy")()),
+        "byValue",
+        byValueRange(1, 2),
+      ),
+    );
+    resumePersistCommit.resolve();
+    await expect(read).resolves.toEqual([renamed]);
+  });
+
+  it("does not let a read miss bring back a row a refresh found deleted", async () => {
+    const { db, hybrid, primary, cache } = await createDBs();
+    const stored = new AsyncDB(primary);
+    await stored.insert(tasksTable, [createTask(1)]);
+
+    const scan = holdNextPrimaryScan(primary);
+    const read = db.intervalScan(tasksTable, "byValue", byValueRange(1, 2));
+    await scan.read;
+    await stored.delete(tasksTable, ["001"]);
+    await execAsync(hybrid.refresh([{ table: tasksTable, ids: ["001"] }]));
+
+    scan.resume();
+    await expect(read).resolves.toEqual([createTask(1)]);
+    expect(await cachedRow(cache, "001")).toEqual([]);
+  });
+
+  it("does not let a read miss overwrite a row that moved out of its range", async () => {
+    const { db, primary, cache } = await createDBs();
+    const stored = new AsyncDB(primary);
+    await stored.insert(tasksTable, [createTask(1)]);
+
+    const scan = holdNextPrimaryScan(primary);
+    const read = db.intervalScan(tasksTable, "byValue", byValueRange(1, 2));
+    await scan.read;
+    const moved = { ...createTask(1), value: 8 };
+    await stored.upsert(tasksTable, [moved]);
+    await expect(
+      db.intervalScan(tasksTable, "byValue", [
+        { eq: [{ col: "value", val: 8 }] },
+      ]),
+    ).resolves.toEqual([moved]);
+
+    scan.resume();
+    await expect(read).resolves.toEqual([createTask(1)]);
+    expect(await cachedRow(cache, "001")).toEqual([moved]);
+  });
+
+  it("does not let a read miss overwrite rows a committed transaction loaded", async () => {
+    const { db, primary, cache } = await createDBs();
+    const stored = new AsyncDB(primary);
+    await stored.insert(tasksTable, [createTask(1)]);
+
+    const scan = holdNextPrimaryScan(primary);
+    const read = db.intervalScan(tasksTable, "byValue", byValueRange(1, 2));
+    await scan.read;
+    const fromOtherTab = createTask(1, "From another tab");
+    await stored.upsert(tasksTable, [fromOtherTab]);
+    const tx = await db.beginTx();
+    await expect(
+      tx.intervalScan(tasksTable, "byIds", [
+        { eq: [{ col: "id", val: "001" }] },
+      ]),
+    ).resolves.toEqual([fromOtherTab]);
+    await tx.commit();
+
+    scan.resume();
+    await expect(read).resolves.toEqual([createTask(1)]);
+    expect(await cachedRow(cache, "001")).toEqual([fromOtherTab]);
+  });
+
+  it("opens one primary transaction for concurrent misses of a readonly transaction", async () => {
+    const { hybrid, primary } = await createDBs();
+    await new AsyncDB(primary).insert(tasksTable, [
+      createTask(1),
+      createTask(5),
+    ]);
+    vi.spyOn(primary, "canUseReadonlyTransactionsForSelectors").mockReturnValue(
+      true,
+    );
+    const originalBeginTx = DB.prototype.beginTx.bind(primary);
+    const beginTx = vi
+      .spyOn(primary, "beginTx")
+      .mockImplementation(function* (mode) {
+        yield* unwrap(waitOneTurn());
+        return yield* originalBeginTx(mode);
       });
-    await waitOneTurn();
-    expect(read).toBe(false);
 
-    await writer.insert(tasksTable, [createTask(1)]);
+    const reader = execSync(hybrid.beginTx("readonly"));
+    await expect(
+      Promise.all([
+        execAsync(
+          reader.intervalScan(tasksTable, "byValue", [
+            { eq: [{ col: "value", val: 1 }] },
+          ]),
+        ),
+        execAsync(
+          reader.intervalScan(tasksTable, "byValue", [
+            { eq: [{ col: "value", val: 5 }] },
+          ]),
+        ),
+      ]),
+    ).resolves.toEqual([[createTask(1)], [createTask(5)]]);
+    await execAsync(reader.rollback());
+    expect(beginTx).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers read misses while a write transaction holds the lock, without filling the cache", async () => {
+    const { db, hybrid, primary, primaryScanSpy } = await createDBs();
+    await new AsyncDB(primary).insert(tasksTable, [createTask(1)]);
+    const range = [{ eq: [{ col: "value", val: 1 }] }];
+    const writer = await db.beginTx();
+    await writer.insert(tasksTable, [createTask(2)]);
+
+    const notBlocked = <T>(promise: Promise<T>) =>
+      Promise.race([promise, waitOneTurn().then(() => "blocked" as const)]);
+    await expect(
+      notBlocked(db.intervalScan(tasksTable, "byValue", range)),
+    ).resolves.toEqual([createTask(1)]);
+    const reader = execSync(hybrid.beginTx("readonly"));
+    await expect(
+      notBlocked(execAsync(reader.intervalScan(tasksTable, "byValue", range))),
+    ).resolves.toEqual([createTask(1)]);
+    execSync(reader.rollback());
+
     await writer.commit();
-    await expect(readPromise).resolves.toEqual([createTask(1)]);
+    // Not filled: answering it again reads the primary.
+    const primaryReads = primaryScanSpy.mock.calls.length;
+    await expect(
+      db.intervalScan(tasksTable, "byValue", range),
+    ).resolves.toEqual([createTask(1)]);
+    expect(primaryScanSpy.mock.calls.length).toBe(primaryReads + 1);
   });
 
   it("makes cached scans wait while tables load", async () => {
@@ -1731,33 +1990,11 @@ describe("HybridDB", () => {
   });
 
   it("shares the concurrency lock across withTraits wrappers", async () => {
-    const { hybrid, primary } = await createDBs();
+    const { hybrid } = await createDBs();
     const db = new AsyncDB(hybrid);
     const traitedDb = new AsyncDB(hybrid.withTraits({ type: "traited" }));
-    const tasks = [createTask(1), createTask(2)];
-    await new AsyncDB(primary).insert(tasksTable, tasks);
 
-    const scanStarted = deferred();
-    const resumeScan = deferred();
-    const originalPrimaryScan = DB.prototype.intervalScan.bind(primary);
-    vi.spyOn(primary, "intervalScan").mockImplementation(
-      function* (table, indexName, clauses, selectOptions) {
-        scanStarted.resolve();
-        yield* unwrap(resumeScan.promise);
-        return yield* originalPrimaryScan(
-          table,
-          indexName,
-          clauses,
-          selectOptions,
-        );
-      },
-    );
-
-    const readPromise = traitedDb.intervalScan(tasksTable, "byValue", [
-      { gte: [{ col: "value", val: 1 }], lte: [{ col: "value", val: 2 }] },
-    ]);
-    await scanStarted.promise;
-
+    const writer = await traitedDb.beginTx();
     let txResolved = false;
     const txPromise = db.beginTx().then((tx) => {
       txResolved = true;
@@ -1766,9 +2003,7 @@ describe("HybridDB", () => {
     await waitOneTurn();
     expect(txResolved).toBe(false);
 
-    resumeScan.resolve();
-    await expect(readPromise).resolves.toEqual(tasks);
-
+    await writer.rollback();
     const tx = await txPromise;
     expect(txResolved).toBe(true);
     await tx.rollback();
